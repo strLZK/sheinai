@@ -1,4 +1,4 @@
-"""通用检查器回归测试：不接模型，用假感知验证规则语义。
+﻿"""通用检查器回归测试：不接模型，用假感知验证规则语义。
 
 每条都对应规则原文里的一个可判定分支。
 """
@@ -47,15 +47,18 @@ class Occlusion(unittest.TestCase):
         ])
 
     def test_supplement_with_same_key_passes(self):
-        t = task("R005", {"target_field": "型号"}, materials=[("main", "package_photos", 1), ("sup", "package_photos", 1)])
+        t = task("R005", {"target_field": "型号"},
+                 materials=[("main", "package_photos", 1), ("sup", "package_photos", 1)])
         self.assertEqual(run("R005", t, self._p()).label, "pass")
 
     def test_supplement_with_other_key_rejects(self):
-        t = task("R005", {"target_field": "型号"}, materials=[("main", "package_photos", 1), ("sup", "package_photos", 1)])
+        t = task("R005", {"target_field": "型号"},
+                 materials=[("main", "package_photos", 1), ("sup", "package_photos", 1)])
         self.assertEqual(run("R005", t, self._p(sup_link="QLAB-2")).label, "reject")
 
     def test_missing_key_is_ambiguous(self):
-        t = task("R005", {"target_field": "型号"}, materials=[("main", "package_photos", 1), ("sup", "package_photos", 1)])
+        t = task("R005", {"target_field": "型号"},
+                 materials=[("main", "package_photos", 1), ("sup", "package_photos", 1)])
         self.assertEqual(run("R005", t, self._p(main_link=None)).label, "ambiguous")
 
     def test_single_view_readable_passes(self):
@@ -144,6 +147,120 @@ class Components(unittest.TestCase):
         p = Perception(fields=[F("m1", 1, "组件表", rows)],
                        visual={"component_table_complete": False})
         self.assertEqual(run("R050", task("R050", meta), p).label, "ambiguous")
+
+
+class NewPrimitives(unittest.TestCase):
+    def test_r001_boundary_cut_rejects(self):
+        p = Perception(visual={"boundary_visible": False})
+        self.assertEqual(run("R001", task("R001"), p).reason_code, "boundary_cut")
+
+    def test_r008_set_mismatch(self):
+        meta = {"declared_component_models": ["A-1", "A-2"]}
+        p = Perception(fields=[F("m1", 1, "组件型号", "A-1, A-3")],
+                       visual={"model_list_complete": True})
+        self.assertEqual(run("R008", task("R008", meta), p).reason_code, "set_mismatch")
+
+    def test_r009_duplicate_serial(self):
+        meta = {"declared_quantity": 2}
+        p = Perception(fields=[F("m1", 1, "序列号", "SN01"), F("m2", 1, "序列号", "SN01")])
+        t = task("R009", meta, materials=[("m1", "product_photos", 1),
+                                          ("m2", "product_photos", 1)])
+        self.assertEqual(run("R009", t, p).reason_code, "serial_duplicate")
+
+    def test_r015_bad_quantity_formats(self):
+        for value in ("0件", "一套", "1.5件"):
+            p = Perception(fields=[F("m1", 1, "件数", value)])
+            self.assertEqual(run("R015", task("R015"), p).label, "reject", value)
+
+    def test_r017_disorder_and_one_sided(self):
+        p = Perception(fields=[F("m1", 1, "启用日", "2030-01-01"),
+                               F("m1", 1, "截止日", "2029-01-01")])
+        self.assertEqual(run("R017", task("R017"), p).label, "reject")
+        p2 = Perception(fields=[F("m1", 1, "启用日", "2029-01-01")])
+        self.assertEqual(run("R017", task("R017"), p2).label, "reject")
+
+    def test_r023_cut_line_through_label(self):
+        meta = {"opening_cut_lines": [{"material_id": "m1",
+                                       "points": [[0.1, 0.5], [0.9, 0.5]]}]}
+        p = Perception(fields=[
+            F("m1", 1, "型号", "EDU-1", bbox=(0.2, 0.45, 0.4, 0.55)),
+            F("m1", 1, "材料编号", "QLAB-1", bbox=(0.2, 0.6, 0.4, 0.7)),
+        ])
+        self.assertEqual(run("R023", task("R023", meta), p).reason_code, "cut_through_label")
+
+    def test_r029_star_count(self):
+        p = Perception(visual={"star_count": 2, "front_complete": True})
+        self.assertEqual(run("R029", task("R029"), p).reason_code, "star_count")
+
+    def test_r032_conflicting_copy(self):
+        p = Perception(fields=[F("m1", 1, "文案", "仅供室内使用\n本产品适合室外长期放置")])
+        self.assertEqual(run("R032", task("R032"), p).reason_code, "text_conflict")
+
+    def test_r033_step_order(self):
+        p = Perception(fields=[F("m1", 1, "步骤", "2 固定主体\n1 连接底座\n3 检查连接")])
+        self.assertEqual(run("R033", task("R033"), p).reason_code, "step_error")
+
+    def test_r037_unit_conversion(self):
+        meta = {"declared_capacity_ml": 1000}
+        self.assertEqual(run("R037", task("R037", meta),
+                             Perception(fields=[F("m1", 1, "容量", "1 L")])).label, "pass")
+        self.assertEqual(run("R037", task("R037", meta),
+                             Perception(fields=[F("m1", 1, "容量", "900 mL")])).label, "reject")
+
+    def test_r038_net_over_gross(self):
+        p = Perception(fields=[F("m1", 1, "净重", "1.2 kg"), F("m1", 1, "总重", "900 g")])
+        self.assertEqual(run("R038", task("R038"), p).reason_code, "net_over_gross")
+
+    def test_r039_range_contains(self):
+        meta = {"declared_height_cm": 25}
+        self.assertEqual(run("R039", task("R039", meta),
+                             Perception(fields=[F("m1", 1, "高度区间", "100~300 mm")])).label, "pass")
+        self.assertEqual(run("R039", task("R039", {"declared_height_cm": 35}),
+                             Perception(fields=[F("m1", 1, "高度区间", "10~30 cm")])).label, "reject")
+
+    def test_r040_percent_sum(self):
+        ok = Perception(fields=[F("m1", 1, "填充物A", "50%"), F("m1", 1, "填充物B", "30%"),
+                                F("m1", 1, "填充物C", "20%")])
+        bad = Perception(fields=[F("m1", 1, "填充物A", "50%"), F("m1", 1, "填充物B", "30%"),
+                                 F("m1", 1, "填充物C", "30%")])
+        self.assertEqual(run("R040", task("R040"), ok).label, "pass")
+        self.assertEqual(run("R040", task("R040"), bad).reason_code, "percent_sum")
+
+    def test_r042_window(self):
+        meta = {"production_date": "2026-01-01"}
+        self.assertEqual(run("R042", task("R042", meta, review="2026-03-01"),
+                             Perception()).reason_code, "window_expired")
+
+    def test_r046_void_marker(self):
+        p = Perception(visual={"void_marker": True})
+        self.assertEqual(run("R046", task("R046"), p).reason_code, "voided")
+        self.assertEqual(run("R046", task("R046"), Perception()).label, "ambiguous")
+
+    def test_r051_batch_range(self):
+        p = Perception(fields=[F("m1", 1, "批次号", "250"),
+                               F("m1", 1, "区间下限", "100"),
+                               F("m1", 1, "区间上限", "200")])
+        self.assertEqual(run("R051", task("R051"), p).reason_code, "batch_out_of_range")
+
+    def test_r055_not_applicable(self):
+        p = Perception(fields=[F("m1", 1, "说明", "充电前阅读说明")])
+        self.assertEqual(run("R055", task("R055", {"category": "玩具", "power_mode": "电池"}),
+                             p).applicability, "not_applicable")
+        self.assertEqual(run("R055", task("R055", {"category": "桌面灯", "power_mode": "可充电"}),
+                             p).label, "pass")
+
+    def test_r056_quantity_condition(self):
+        p = Perception(fields=[F("m1", 1, "内含物清单", "灯体 x1")])
+        self.assertEqual(run("R056", task("R056", {"declared_quantity": 1}), p).applicability,
+                         "not_applicable")
+        self.assertEqual(run("R056", task("R056", {"declared_quantity": 3}), p).label, "pass")
+
+    def test_r058_prefix_by_production_date(self):
+        meta = {"production_date": "2025-12-31"}
+        self.assertEqual(run("R058", task("R058", meta),
+                             Perception(fields=[F("m1", 1, "型号", "OLD-753")])).label, "pass")
+        self.assertEqual(run("R058", task("R058", meta),
+                             Perception(fields=[F("m1", 1, "型号", "NEW-753")])).label, "reject")
 
 
 if __name__ == "__main__":

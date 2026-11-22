@@ -30,6 +30,16 @@ def _cmp(op: str, left, right) -> str:
 
     if op == "eq":
         return TRUE if nfkc(left) == nfkc(right) else FALSE
+    try:
+        a, b = float(left), float(right)
+    except (TypeError, ValueError):
+        return UNKNOWN
+    if op == "gt":
+        return TRUE if a > b else FALSE
+    if op == "lt":
+        return TRUE if a < b else FALSE
+    if op == "ge":
+        return TRUE if a >= b else FALSE
     raise ValueError(f"unsupported applicability op: {op}")
 
 

@@ -79,6 +79,8 @@ def t_field_regex(ctx: Ctx, chk: dict):
     key, pattern = chk["field"], chk["pattern"]
     value = _value(ctx, key)
     if value is None:
+        if chk.get("missing_is_fail") and any(k == key for _, k in ctx.percept.absent):
+            return "fail", chk["code"], f"区域完整可见，但缺少“{key}”。", []
         return "unknown", "field_unreadable", f"“{key}”不可读或未检出。", []
     ok = re.match(pattern, nfkc(value))
     if not ok:
@@ -279,7 +281,12 @@ def t_visual_flag(ctx: Ctx, chk: dict):
     v = ctx.percept.visual.get(key)
     if v is None:
         return "unknown", chk.get("unknown_code", "visual_unclear"), chk.get("unknown_reason", f"无法判断 {key}。"), []
-    if v is False:
+    if chk.get("unknown_when_true") is not None:
+        if v is True:
+            return "unknown", chk.get("unknown_code", "visual_unclear"), chk.get("unknown_reason", f"{key} 无法确认。"), []
+        return PASS, "", "", []
+    bad = (v is True) if chk.get("fail_when_true") else (v is False)
+    if bad:
         return "fail", chk.get("code", "visual_violation"), chk.get("reason", f"{key} 不满足要求。"), []
     return PASS, "", "", []
 
@@ -378,6 +385,399 @@ def t_undefined_small(ctx: Ctx, chk: dict):
     return "unknown", "placement_unclear", "型号所在载体无法确认。", []
 
 
+# ---------------------------------------------------------------- 文本类
+
+def t_text_contains(ctx: Ctx, chk: dict):
+    key = chk["field"]
+    v = _value(ctx, key)
+    if v is None:
+        if any(k == key for _, k in ctx.percept.absent):
+            return "fail", chk.get("code", "text_missing"), f"区域完整可见，但缺少“{key}”。", []
+        return "unknown", "text_unreadable", f"“{key}”不可读。", []
+    text = nfkc(v)
+    forbidden = [f for f in chk.get("forbid", []) if nfkc(f) in text]
+    if forbidden:
+        return "fail", chk.get("code", "text_forbidden"), f"出现了不应同时存在的表述：{forbidden}。", []
+    missing = [m for m in chk.get("must", []) if nfkc(m) not in text]
+    if missing:
+        return "fail", chk.get("code", "text_missing"), f"缺少必需表述：{missing}。", []
+    return PASS, "", "", _ev(key, f"{key}={v}", ctx.percept)
+
+
+def t_text_order(ctx: Ctx, chk: dict):
+    key = chk["field"]
+    v = _value(ctx, key)
+    if v is None:
+        return "unknown", "text_unreadable", f"“{key}”不可读。", []
+    text = nfkc(v)
+    pos = -1
+    for item in chk["sequence"]:
+        idx = text.find(nfkc(item))
+        if idx < 0:
+            return "fail", chk.get("code", "step_missing"), f"缺少步骤：{item}。", []
+        if idx < pos:
+            return "fail", chk.get("code", "step_order"), f"步骤次序与规定不符（{item} 出现在前一步之前）。", []
+        pos = idx
+    return PASS, "", "", _ev(key, f"{key}={v}", ctx.percept)
+
+
+# ---------------------------------------------------------------- 日期类
+
+def t_date_pair(ctx: Ctx, chk: dict):
+    start_key, end_key = chk.get("start", "启用日"), chk.get("end", "截止日")
+    s_raw, e_raw = _value(ctx, start_key), _value(ctx, end_key)
+    if s_raw is None or e_raw is None:
+        present = [k for k, v in ((start_key, s_raw), (end_key, e_raw)) if v]
+        if present and chk.get("both_required", True):
+            return "fail", "date_incomplete", f"只给出了一端日期（{present[0]}），另一端缺失。", []
+        return "unknown", "date_unreadable", "日期不可读。", []
+    s, e = parse_date(s_raw), parse_date(e_raw)
+    if s is None or e is None:
+        return "fail", chk.get("code", "date_invalid"), f"日期非法：{s_raw!r} / {e_raw!r}。", []
+    if s > e:
+        return "fail", chk.get("code", "date_disorder"), f"启用日 {s_raw} 晚于截止日 {e_raw}。", []
+    if chk.get("within_review"):
+        if not (s <= parse_date(ctx.review) <= e):
+            return "fail", chk.get("code", "date_out_of_range"), \
+                   f"审核基准日 {ctx.review} 不在 {s_raw}~{e_raw} 内。", []
+    return PASS, "", "", _ev(start_key, f"{start_key}={s_raw}", ctx.percept) + _ev(end_key, f"{end_key}={e_raw}", ctx.percept)
+
+
+def t_date_window(ctx: Ctx, chk: dict):
+    prod = ctx.meta.get("production_date") or _value(ctx, chk.get("field", "生产日期"))
+    if not prod:
+        return "unknown", "production_unknown", "生产日期未知。", []
+    p, r = parse_date(prod), parse_date(ctx.review)
+    if p is None or r is None:
+        return "unknown", "date_unreadable", "生产日期或审核日期不可读。", []
+    days = chk.get("days", 30)
+    if r < p:
+        return "fail", "before_production", f"审核基准日 {ctx.review} 早于生产日 {prod}。", []
+    if (r - p).days > days:
+        return "fail", "window_expired", f"审核基准日距生产日 {(r - p).days} 天，超过 {days} 天。", []
+    return PASS, "", "", []
+
+
+# ---------------------------------------------------------------- 数值类
+
+def _measure(text, scales):
+    if text is None:
+        return None
+    s = nfkc(text).lower().replace(" ", "")
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)([a-z\u4e00-\u9fff%]*)$", s)
+    if not m:
+        return None
+    value, unit = float(m.group(1)), m.group(2)
+    if unit == "":
+        return value
+    scale = scales.get(unit)
+    return None if scale is None else value * scale
+
+
+def t_numeric(ctx: Ctx, chk: dict):
+    key = chk["field"]
+    raw = _value(ctx, key)
+    got = _measure(raw, chk["units"])
+    if got is None:
+        return "unknown", "number_unreadable", f"“{key}”不可读或单位不在允许范围。", []
+    target = chk["target"]
+    if target.get("kind") == "metadata":
+        want = ctx.meta.get(target["key"])
+        if isinstance(want, bool) or want is None:
+            return "unknown", "target_unknown", f"任务未给出 {target['key']}。", []
+        want = float(want) * target.get("scale", 1)
+    else:
+        want = float(target["value"])
+    op = chk.get("op", "eq")
+    tol = chk.get("tolerance", 0)
+    ok = {
+        "eq": abs(got - want) <= tol,
+        "le": got <= want,
+        "ge": got >= want,
+        "lt": got < want,
+        "gt": got > want,
+    }[op]
+    if not ok:
+        return "fail", chk.get("code", "number_mismatch"), f"“{key}”={raw!r} 不满足 {op} {want:g}。", []
+    return PASS, "", "", _ev(key, f"{key}={raw}", ctx.percept)
+
+
+def t_percent_sum(ctx: Ctx, chk: dict):
+    fields = chk["fields"]
+    values = []
+    for key in fields:
+        raw = _value(ctx, key)
+        v = _measure(raw, {"%": 1, "％": 1})
+        if v is None:
+            return "unknown", "percent_unreadable", f"“{key}”不可读，不能当作 0。", []
+        if not (0 <= v <= 100):
+            return "fail", "percent_out_of_range", f"“{key}”={raw!r} 不在 0~100。", []
+        values.append(v)
+    if abs(sum(values) - 100) > 1e-9:
+        return "fail", "percent_sum", f"三项合计 {sum(values):g}%，不等于 100%。", []
+    return PASS, "", "", []
+
+
+# ---------------------------------------------------------------- 集合/表格类
+
+def _items(text):
+    return [x for x in re.split(r"[,，、;；/|\s]+", nfkc(text)) if x]
+
+
+def t_set_equals(ctx: Ctx, chk: dict):
+    raw = _value(ctx, chk["field"])
+    if raw is None:
+        return "unknown", "list_unreadable", f"“{chk['field']}”不可读。", []
+    if chk.get("complete_key") and ctx.percept.visual.get(chk["complete_key"]) is False:
+        return "unknown", "list_incomplete", "列表不完整可见，无法确认集合。", []
+    want = [str(x) for x in (ctx.meta.get(chk["target"]) or [])]
+    if not want:
+        return "unknown", "target_unknown", "任务未给出比对清单。", []
+    got = _items(raw)
+    got_keys = {model_key(x) for x in got}
+    want_keys = {model_key(x) for x in want}
+    if got_keys != want_keys:
+        return ("fail", chk.get("code", "set_mismatch"),
+                f"集合不一致：缺 {sorted(want_keys - got_keys)}，多 {sorted(got_keys - want_keys)}。", [])
+    return PASS, "", "", _ev(chk["field"], f"{chk['field']}={raw}", ctx.percept)
+
+
+def t_unique_serials(ctx: Ctx, chk: dict):
+    key = chk.get("field", "序列号")
+    serials = [f for f in ctx.percept.by_key(key) if f.readable and f.value]
+    declared = ctx.meta.get("declared_quantity")
+    unreadable = [f for f in ctx.percept.by_key(key) if not f.readable]
+    if unreadable:
+        return "unknown", "serial_unreadable", "存在无法辨认的序列号。", []
+    if declared is None:
+        return "unknown", "quantity_unknown", "未申报件数。", []
+    if len(serials) < int(declared):
+        return "fail", "serial_missing", f"申报 {declared} 件，仅读到 {len(serials)} 个序列号。", []
+    values = [nfkc(f.value) for f in serials]
+    if len(set(values)) != len(values):
+        return "fail", "serial_duplicate", "存在重复序列号。", []
+    return PASS, "", "", []
+
+
+def t_three_way(ctx: Ctx, chk: dict):
+    keys = chk["fields"]
+    declared = ctx.meta.get(chk.get("declared_key", "declared_material_number"))
+    vals = {}
+    for key in keys:
+        v = _value(ctx, key)
+        if v is None:
+            return "unknown", "number_unreadable", f"“{key}”不可读。", []
+        vals[key] = nfkc(v)
+    if declared is None:
+        return "unknown", "declared_unknown", "任务未申报材料编号。", []
+    all_vals = list(vals.values()) + [nfkc(declared)]
+    if len(set(all_vals)) != 1:
+        return "fail", chk.get("code", "number_mismatch"), f"三方编号不一致：{vals}，申报={declared}。", []
+    return PASS, "", "", []
+
+
+def t_version_match(ctx: Ctx, chk: dict):
+    want = ctx.meta.get("required_document_version")
+    got = _value(ctx, chk.get("field", "版本"))
+    if want is None:
+        return "unknown", "version_unknown", "任务未指定文件版本。", []
+    if got is None:
+        return "unknown", "version_unreadable", "文件版本不可读。", []
+    if nfkc(got) != nfkc(str(want)):
+        return "fail", chk.get("code", "version_mismatch"), f"版本 {got!r} 与指定版本 {want!r} 不一致。", []
+    return PASS, "", "", []
+
+
+def t_cut_crossing(ctx: Ctx, chk: dict):
+    lines = ctx.meta.get("opening_cut_lines") or []
+    if not lines:
+        return "unknown", "cut_unknown", "任务未给出开封切线。", []
+    fields = [f for k in chk["fields"] for f in ctx.percept.by_key(k)]
+    if not fields:
+        return "unknown", "field_unreadable", "型号/材料编号不可读，无法判断切线。", []
+    if any(f.bbox is None for f in fields):
+        return "unknown", "bbox_missing", "缺少字段区域坐标，无法判断切线是否穿过。", []
+
+    def cross(seg, box):
+        (x1, y1), (x2, y2) = seg
+        bx1, by1, bx2, by2 = box
+        for i in range(101):
+            t = i / 100
+            x, y = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+            if bx1 <= x <= bx2 and by1 <= y <= by2:
+                return True
+        return False
+
+    for line in lines:
+        pts = line.get("points") or []
+        if len(pts) != 2:
+            continue
+        for f in fields:
+            if f.material_id == line.get("material_id") and cross(pts, f.bbox):
+                return "fail", "cut_through_label", f"开封切线穿过了“{f.key}”字段。", []
+    return PASS, "", "", []
+
+
+def t_cert_conflict(ctx: Ctx, chk: dict):
+    groups: dict[str, list[dict]] = {}
+    for mid in {f.material_id for f in ctx.percept.fields}:
+        fields = {f.key: f.value for f in ctx.percept.fields
+                  if f.material_id == mid and f.readable and f.value}
+        if "材料编号" in fields:
+            groups.setdefault(nfkc(fields["材料编号"]), []).append(fields)
+    for number, rows in groups.items():
+        names = {nfkc(r.get("联系方名称", "")) for r in rows}
+        if len(rows) > 1 and len(names) > 1:
+            return ("conflict", "same_number_conflict",
+                    f"同一材料编号 {number} 下出现不同联系方名称：{sorted(names)}。", [])
+    return PASS, "", "", []
+
+
+def t_scheme(ctx: Ctx, chk: dict):
+    number = _value(ctx, chk.get("field", "材料编号"))
+    if number is None:
+        return "unknown", "number_unreadable", "材料编号不可读。", []
+    on_pkg = ctx.percept.visual.get("tag_on_outer_package")
+    connected = ctx.percept.visual.get("label_connected")
+    if on_pkg is True:
+        return PASS, "", "", []
+    if on_pkg is False and connected is True:
+        return PASS, "", "", []
+    return "unknown", "scheme_unclear", "既不能确认位于包装上，也不能确认附签连接关系。", []
+
+
+def t_model_coverage(ctx: Ctx, chk: dict):
+    raw = _value(ctx, chk.get("field", "覆盖型号"))
+    declared = ctx.meta.get("declared_model")
+    if raw is None:
+        return "unknown", "coverage_unreadable", "覆盖型号不可读。", []
+    if not declared:
+        return "unknown", "declared_unknown", "未申报型号。", []
+    text = nfkc(raw)
+    if "*" in text or "全部型号" in text or "系列" in text:
+        return "fail", "wildcard_coverage", f"覆盖型号使用通配或系列名：{raw!r}。", []
+    if model_key(declared) not in {model_key(x) for x in _items(raw)}:
+        return "fail", "coverage_missing", f"覆盖型号 {raw!r} 未包含申报型号 {declared}。", []
+    return PASS, "", "", []
+
+
+def t_spec_match(ctx: Ctx, chk: dict):
+    table, pkg = _value(ctx, chk.get("table", "规格表")), _value(ctx, chk.get("field", "包装规格"))
+    declared = ctx.meta.get("declared_model")
+    if not all([table, pkg, declared]):
+        return "unknown", "spec_unreadable", "规格表或包装规格不可读。", []
+    try:
+        rows = json.loads(table)
+        row = next(r for r in rows if model_key(str(r.get("model", ""))) == model_key(declared))
+    except Exception:  # noqa: BLE001
+        return "unknown", "spec_table_unreadable", "规格表无法定位申报型号。", []
+    if nfkc(str(row.get("spec", ""))) != nfkc(pkg):
+        return "fail", "spec_mismatch", f"申报型号对应规格 {row.get('spec')!r} 与包装规格 {pkg!r} 不一致。", []
+    return PASS, "", "", []
+
+
+def t_anchor_match(ctx: Ctx, chk: dict):
+    pairs = chk["pairs"]
+    for a, b in pairs:
+        va, vb = _value(ctx, a), _value(ctx, b)
+        if va is None or vb is None:
+            return "unknown", "anchor_unreadable", f"“{a}/{b}”不可读，锚点无法核对。", []
+        if nfkc(va) != nfkc(vb):
+            return "fail", "anchor_mismatch", f"包装 {a}={va!r} 与证明附图 {b}={vb!r} 不一致。", []
+    return PASS, "", "", []
+
+
+def t_batch_range(ctx: Ctx, chk: dict):
+    batch = _measure(_value(ctx, chk.get("field", "批次号")), {"": 1})
+    lo = _measure(_value(ctx, chk.get("low", "区间下限")), {"": 1})
+    hi = _measure(_value(ctx, chk.get("high", "区间上限")), {"": 1})
+    if batch is None or lo is None or hi is None:
+        return "unknown", "range_unreadable", "批次号或区间不可读。", []
+    if not (lo <= batch <= hi):
+        return "fail", chk.get("code", "batch_out_of_range"), f"批次号 {batch:g} 不在 [{lo:g}, {hi:g}] 内。", []
+    return PASS, "", "", []
+
+
+def t_visual_value(ctx: Ctx, chk: dict):
+    key = chk["key"]
+    v = ctx.percept.visual.get(key)
+    if v is None:
+        return "unknown", chk.get("unknown_code", "visual_unclear"), chk.get("unknown_reason", f"无法判断 {key}。"), []
+    if v != chk["eq"]:
+        return "fail", chk.get("code", "visual_mismatch"), chk.get("reason", f"{key}={v!r}，要求 {chk['eq']!r}。"), []
+    return PASS, "", "", []
+
+
+def t_numeric_pair(ctx: Ctx, chk: dict):
+    a_key, b_key = chk["fields"]
+    a = _measure(_value(ctx, a_key), chk["units"])
+    b = _measure(_value(ctx, b_key), chk["units"])
+    if a is None or b is None:
+        return "unknown", "number_unreadable", f"“{a_key}/{b_key}”不可读。", []
+    if a <= 0 or b <= 0:
+        return "fail", chk.get("code", "non_positive"), "两个数值都必须大于零。", []
+    op = chk.get("op", "le")
+    ok = a <= b if op == "le" else a >= b
+    if not ok:
+        return "fail", chk.get("code", "pair_order"), f"{a_key}={a:g} 不满足 {op} {b_key}={b:g}。", []
+    return PASS, "", "", []
+
+
+def t_range_contains(ctx: Ctx, chk: dict):
+    raw = _value(ctx, chk["field"])
+    want = ctx.meta.get(chk["target"])
+    if raw is None:
+        return "unknown", "range_unreadable", f"“{chk['field']}”不可读。", []
+    if want is None:
+        return "unknown", "target_unknown", "任务未给出申报值。", []
+    m = re.match(r"^\s*([0-9.]+)\s*([a-z\u4e00-\u9fff]*)\s*[~\-—至到]\s*([0-9.]+)\s*([a-z\u4e00-\u9fff]*)",
+                 nfkc(raw).lower().replace(" ", ""))
+    if not m:
+        return "unknown", "range_unreadable", f"区间 {raw!r} 无法解析。", []
+    units = chk["units"]
+    lo = _measure(m.group(1) + (m.group(2) or m.group(4)), units)
+    hi = _measure(m.group(3) + (m.group(4) or m.group(2)), units)
+    if lo is None or hi is None:
+        return "unknown", "unit_unknown", f"区间单位不在允许范围：{raw!r}。", []
+    v = float(want) * chk.get("target_scale", 1)
+    if not (lo <= v <= hi):
+        return "fail", chk.get("code", "range_mismatch"), f"申报值 {v:g} 不在区间 [{lo:g}, {hi:g}] 内。", []
+    return PASS, "", "", []
+
+
+def t_version_prefix(ctx: Ctx, chk: dict):
+    value = _value(ctx, chk.get("field", "型号"))
+    if value is None:
+        return "unknown", "model_unreadable", "型号不可读。", []
+    prod = ctx.meta.get("production_date") or _value(ctx, chk.get("date_field", "生产日期"))
+    if not prod:
+        return "unknown", "production_unknown", "生产日期未知，无法确定型号前缀。", []
+    d = parse_date(prod)
+    if d is None:
+        return "unknown", "date_unreadable", "生产日期不可读。", []
+    cutoff = parse_date(chk.get("cutoff", "2026-01-01"))
+    want = chk.get("before", "OLD-") if d < cutoff else chk.get("after", "NEW-")
+    if not nfkc(value).startswith(want):
+        return "fail", chk.get("code", "model_prefix"), f"生产日 {prod} 要求 {want} 前缀，实际 {value!r}。", []
+    return PASS, "", "", []
+
+
+def t_dot_color(ctx: Ctx, chk: dict):
+    if ctx.meta.get("image_color_mode") == "grayscale":
+        return "unknown", "grayscale", "黑白照片无法判断颜色。", []
+    declared = ctx.meta.get("declared_color_name")
+    mapping = {"蓝版": "蓝色", "蓝": "蓝色", "黄版": "黄色", "黄": "黄色"}
+    want = mapping.get(nfkc(declared)) if declared else None
+    if want is None:
+        return "unknown", "color_unknown", "任务未声明颜色版本。", []
+    got = ctx.percept.visual.get(chk.get("key", "dot_color"))
+    if got is None:
+        return "unknown", "color_unclear", "无法判断标识圆点的颜色。", []
+    if nfkc(str(got)) != want:
+        return "fail", chk.get("code", "color_mismatch"), f"声明 {declared}，但标识圆点为 {got!r}。", []
+    return PASS, "", "", []
+
+
 DISPATCH = {
     "field_present": t_field_present,
     "field_regex": t_field_regex,
@@ -396,6 +796,28 @@ DISPATCH = {
     "declared_pairs": t_declared_pairs,
     "color_conflict": t_color_conflict,
     "undefined_small": t_undefined_small,
+    "text_contains": t_text_contains,
+    "text_order": t_text_order,
+    "date_pair": t_date_pair,
+    "date_window": t_date_window,
+    "numeric": t_numeric,
+    "percent_sum": t_percent_sum,
+    "set_equals": t_set_equals,
+    "unique_serials": t_unique_serials,
+    "three_way": t_three_way,
+    "version_match": t_version_match,
+    "cut_crossing": t_cut_crossing,
+    "cert_conflict": t_cert_conflict,
+    "scheme": t_scheme,
+    "model_coverage": t_model_coverage,
+    "spec_match": t_spec_match,
+    "anchor_match": t_anchor_match,
+    "batch_range": t_batch_range,
+    "visual_value": t_visual_value,
+    "numeric_pair": t_numeric_pair,
+    "range_contains": t_range_contains,
+    "version_prefix": t_version_prefix,
+    "dot_color": t_dot_color,
 }
 
 

@@ -196,7 +196,7 @@ class VlmPerceiver:
 
         visual = {}
         for k, v in (data.get("visual") or {}).items():
-            visual[str(k)] = v if isinstance(v, bool) else None
+            visual[str(k)] = v if isinstance(v, (bool, int, str)) else None
         for mid in data.get("void_material_ids") or []:
             visual[f"void:{mid}"] = True
 
