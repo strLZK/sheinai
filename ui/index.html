@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>O2 商品审核官 · 控制台</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c1f23; --muted:#6b7280; --line:#e5e7eb;
+          --brand:#0f766e; --brand-2:#115e59; --warn:#b45309; --bad:#b91c1c; --ok:#047857; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+         color:var(--ink); background:var(--bg); }
+  header { display:flex; align-items:center; gap:16px; padding:12px 20px; background:var(--card);
+           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:15px; margin:0; font-weight:600; }
+  header .badge { font-size:12px; padding:2px 8px; border-radius:999px; background:#ecfdf5; color:var(--brand-2); }
+  header .spacer { flex:1; }
+  header .muted { color:var(--muted); font-size:12px; }
+  main { display:grid; grid-template-columns:190px 1fr; min-height:calc(100vh - 52px); }
+  nav { border-right:1px solid var(--line); background:var(--card); padding:12px 8px; }
+  nav button { display:block; width:100%; text-align:left; padding:9px 12px; margin-bottom:4px;
+               border:0; background:transparent; border-radius:8px; cursor:pointer; font-size:13.5px; color:var(--ink); }
+  nav button:hover { background:#f3f4f6; }
+  nav button.active { background:#ecfdf5; color:var(--brand-2); font-weight:600; }
+  section { padding:20px 24px; display:none; }
+  section.active { display:block; }
+  h2 { font-size:16px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:12.5px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:14px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  button.act { padding:7px 12px; border:1px solid var(--brand); background:var(--brand); color:#fff;
+               border-radius:8px; cursor:pointer; font-size:13px; }
+  button.act.ghost { background:#fff; color:var(--brand); }
+  button.act:disabled { opacity:.5; cursor:default; }
+  button.sm { padding:3px 8px; font-size:12px; }
+  input[type=text], select { padding:6px 9px; border:1px solid var(--line); border-radius:8px; font-size:13px; background:#fff; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  tr.click { cursor:pointer; }
+  tr.click:hover { background:#f9fafb; }
+  .tag { display:inline-block; font-size:11.5px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); }
+  .pass { color:var(--ok); border-color:#a7f3d0; background:#ecfdf5; }
+  .reject { color:var(--bad); border-color:#fecaca; background:#fef2f2; }
+  .ambiguous { color:var(--warn); border-color:#fde68a; background:#fffbeb; }
+  .error { color:#fff; background:#6b7280; border-color:#6b7280; }
+  pre { background:#0f172a; color:#e2e8f0; padding:12px; border-radius:8px; overflow:auto; font-size:12px; }
+  .err { color:var(--bad); font-size:12.5px; }
+  .kv { display:grid; grid-template-columns:110px 1fr; gap:6px 12px; font-size:13px; }
+  .kv div:nth-child(odd) { color:var(--muted); }
+  .stage { position:relative; display:inline-block; max-width:640px; }
+  .stage img { max-width:100%; border:1px solid var(--line); border-radius:8px; display:block; }
+  .box { position:absolute; border:2px solid #ef4444; background:rgba(239,68,68,.12); border-radius:2px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .muted { color:var(--muted); }
+  .pill { font-size:12px; padding:2px 8px; border-radius:999px; background:#f3f4f6; }
+  .flexlist { display:flex; gap:8px; flex-wrap:wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>O2 商品审核官 · 控制台</h1>
+  <span class="badge" id="activeBadge">基线</span>
+  <span class="spacer"></span>
+  <span class="muted" id="runInfo">未运行</span>
+</header>
+
+<main>
+  <nav>
+    <button data-tab="rules" class="active">规则管理</button>
+    <button data-tab="build">构建状态</button>
+    <button data-tab="evidence">审核证据</button>
+    <button data-tab="versions">版本比较</button>
+    <button data-tab="plugins">插件配置</button>
+  </nav>
+
+  <div>
+    <!-- 规则管理 -->
+    <section id="rules" class="active">
+      <h2>规则管理</h2>
+      <div class="sub">导入、去重、异常定位。规则是数据：改动只影响对应产物。</div>
+      <div class="card">
+        <div class="row">
+          <button class="act" onclick="importRules()">重新导入规则</button>
+          <button class="act ghost" onclick="buildAll()">构建全部</button>
+          <span class="pill" id="ruleStats">—</span>
+        </div>
+        <div id="importErrors" class="err" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <table>
+          <thead><tr><th>规则</th><th>版本</th><th>标题</th><th>产物</th><th>artifact_version</th><th>sha</th><th></th></tr></thead>
+          <tbody id="ruleRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 构建状态 -->
+    <section id="build">
+      <h2>构建状态</h2>
+      <div class="sub">单条真实构建、重试幂等、失败过滤、结果导出。</div>
+      <div class="card">
+        <div class="row">
+          <select id="buildFilter">
+            <option value="all">全部</option>
+            <option value="built">已构建</option>
+            <option value="missing">未构建</option>
+          </select>
+          <button class="act" onclick="renderBuild()">刷新</button>
+          <span class="spacer"></span>
+          <a class="act ghost" href="/api/export" download="predictions.jsonl">导出结果 JSONL</a>
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="font-size:13px;margin:0 0 8px">批量任务（可续跑 · 中断恢复）</h3>
+        <div class="row">
+          <select id="jobPerceiver">
+            <option value="null">无模型</option>
+            <option value="vlm">视觉模型</option>
+          </select>
+          <input type="text" id="jobLimit" value="20" style="width:80px" title="单元数量，空=全量" />
+          <button class="act" onclick="startJob()">开始任务</button>
+          <button class="act ghost" onclick="stopJob()">停止</button>
+          <button class="act ghost" onclick="loadJobs()">刷新任务列表</button>
+        </div>
+        <div id="jobProgress" class="muted" style="margin-top:10px">无进行中的任务</div>
+        <div id="jobList" style="margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <table>
+          <thead><tr><th>规则</th><th>版本</th><th>状态</th><th>artifact_version</th><th>操作</th></tr></thead>
+          <tbody id="buildRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 审核证据 -->
+    <section id="evidence">
+      <h2>审核证据</h2>
+      <div class="sub">结论 → 材料 → 源页码 → 事实 → 规则原文。bbox 为可选。</div>
+      <div class="card">
+        <div class="row">
+          <select id="perceiver">
+            <option value="null">无模型（快，纯规则）</option>
+            <option value="vlm">视觉模型（慢，需配置）</option>
+          </select>
+          <input type="text" id="limit" value="10" style="width:80px" title="单元数量上限" />
+          <label class="muted"><input type="checkbox" id="allUnits" /> 全量</label>
+          <button class="act" id="runBtn" onclick="runInfer()">运行审核</button>
+          <span class="pill" id="inferInfo">—</span>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <table>
+            <thead><tr><th>单元</th><th>规则</th><th>结论</th><th>证据</th></tr></thead>
+            <tbody id="unitRows"></tbody>
+          </table>
+        </div>
+        <div class="card" id="unitDetail"><span class="muted">选择左侧单元查看证据</span></div>
+      </div>
+    </section>
+
+    <!-- 版本比较 -->
+    <section id="versions">
+      <h2>版本比较</h2>
+      <div class="sub">按公开标签统计修复 / 新增错误 / 未变化；激活或回滚活动版本。</div>
+      <div class="card">
+        <div class="row">
+          <button class="act" onclick="loadVersions()">刷新比较</button>
+          <button class="act ghost" onclick="setActive('candidate')">激活候选</button>
+          <button class="act ghost" onclick="setActive('baseline')">回滚基线</button>
+        </div>
+      </div>
+      <div class="card" id="versionSummary"><span class="muted">尚未比较</span></div>
+      <div class="card">
+        <table>
+          <thead><tr><th>单元</th><th>规则</th><th>真值</th><th>当前输出</th></tr></thead>
+          <tbody id="versionRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 插件配置 -->
+    <section id="plugins">
+      <h2>插件配置</h2>
+      <div class="sub">两个独立插件：结论质量、证据依据。禁用后不影响另一个。</div>
+      <div class="card" id="pluginBox"></div>
+      <div class="card">
+        <pre id="pluginReport">运行插件后在此显示报告</pre>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let RULES = [];
+
+async function api(path, body) {
+  const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {};
+  const res = await fetch(path, opt);
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('json')) return res.text();
+  return res.json();
+}
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.remove('active'));
+  document.querySelectorAll('section').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  $('#' + b.dataset.tab).classList.add('active');
+  if (b.dataset.tab === 'build') { renderBuild(); loadJobs(); }
+  if (b.dataset.tab === 'evidence') loadUnits();
+  if (b.dataset.tab === 'versions') loadVersions();
+});
+
+async function boot() {
+  const st = await api('/api/state');
+  $('#activeBadge').textContent = st.active === 'candidate' ? '候选版本' : '基线';
+  $('#runInfo').textContent = st.last_infer ? ('最近运行：' + st.last_infer) : '未运行';
+  renderPlugins(st.plugins || {});
+  await importRules();
+}
+
+async function importRules() {
+  const r = await api('/api/rules/import', {});
+  $('#ruleStats').textContent = `导入 ${r.total} 行 / 唯一规则 ${r.unique} 条`;
+  const box = $('#importErrors');
+  box.innerHTML = (r.errors || []).length
+    ? '异常 ' + r.errors.length + ' 条：' + r.errors.map(e => `第 ${e.line} 行 ${e.error}`).join('；')
+    : '';
+  const list = await api('/api/rules');
+  RULES = list.rules || [];
+  renderRules();
+  renderBuild();
+}
+
+function renderRules() {
+  $('#ruleRows').innerHTML = RULES.map(r => `
+    <tr>
+      <td>${r.rule_id}</td><td>${r.version}</td><td>${r.title || ''}</td>
+      <td>${r.built ? '<span class="tag pass">已构建</span>' : '<span class="tag">未构建</span>'}</td>
+      <td class="muted">${r.artifact_version || '-'}</td>
+      <td class="muted">${r.sha256 || '-'}</td>
+      <td><button class="act sm" onclick="buildOne('${r.rule_id}','${r.version}')">构建</button></td>
+    </tr>`).join('');
+}
+
+function renderBuild() {
+  const filter = $('#buildFilter').value;
+  const items = RULES.filter(r => filter === 'all' || (filter === 'built' ? r.built : !r.built));
+  $('#buildRows').innerHTML = items.map(r => `
+    <tr>
+      <td>${r.rule_id}</td><td>${r.version}</td>
+      <td>${r.built ? '<span class="tag pass">built</span>' : '<span class="tag">pending</span>'}</td>
+      <td class="muted">${r.artifact_version || '-'}</td>
+      <td><button class="act sm" onclick="buildOne('${r.rule_id}','${r.version}')">重试</button></td>
+    </tr>`).join('') || '<tr><td colspan="5" class="muted">无匹配项</td></tr>';
+}
+
+async function buildOne(ruleId, version) {
+  const r = await api('/api/build', {rule_id: ruleId, version});
+  if (!r.ok) return alert(r.error || 'build failed');
+  await importRules();
+}
+
+async function buildAll() {
+  const r = await api('/api/build/all', {});
+  await importRules();
+  alert(`已构建 ${r.built} 条`);
+}
+
+// ---------------- 可续跑任务 ----------------
+let JOB_ID = null;
+
+async function startJob() {
+  const limit = parseInt($('#jobLimit').value || '0', 10);
+  const r = await api('/api/job/start', {perceiver: $('#jobPerceiver').value, limit});
+  JOB_ID = r.job_id;
+  pollJob();
+}
+
+async function stopJob() {
+  await api('/api/job/stop', {});
+  setTimeout(pollJob, 300);
+}
+
+async function resumeJob(id) {
+  JOB_ID = id;
+  await api('/api/job/resume', {job_id: id});
+  pollJob();
+}
+
+async function pollJob() {
+  if (!JOB_ID) return;
+  const s = await api('/api/job/status?job_id=' + encodeURIComponent(JOB_ID));
+  if (s.error) return;
+  const pct = s.total ? Math.round(s.done / s.total * 100) : 0;
+  $('#jobProgress').innerHTML =
+    `<div>${s.job_id} · ${s.status}</div>
+     <div style="height:8px;background:#e5e7eb;border-radius:99px;margin:6px 0;overflow:hidden">
+       <div style="height:100%;width:${pct}%;background:#0f766e"></div></div>
+     <div class="muted">完成 ${s.done} / ${s.total} · 待处理 ${s.pending} · 失败 ${s.error}（${pct}%）</div>`;
+  if (s.status === 'running') setTimeout(pollJob, 1200);
+  else loadJobs();
+}
+
+async function loadJobs() {
+  const r = await api('/api/jobs');
+  const items = (r.jobs || []).filter(j => j.kind === 'infer');
+  $('#jobList').innerHTML = items.slice(0, 5).map(j => {
+    const pct = j.total ? Math.round(j.done / j.total * 100) : 0;
+    return `<div class="row" style="padding:4px 0;border-bottom:1px solid #f1f5f9">
+      <span class="muted" style="min-width:230px">${j.job_id}</span>
+      <span class="pill">${j.status}</span>
+      <span class="muted">${j.done}/${j.total}（${pct}%）</span>
+      <button class="act sm" onclick="resumeJob('${j.job_id}')">继续</button>
+    </div>`;
+  }).join('') || '<span class="muted">暂无任务</span>';
+}
+
+async function runInfer() {
+  const btn = $('#runBtn'); btn.disabled = true; btn.textContent = '运行中…';
+  try {
+    const limit = $('#allUnits').checked ? 0 : parseInt($('#limit').value || '10', 10);
+    const r = await api('/api/infer', {perceiver: $('#perceiver').value, limit});
+    $('#inferInfo').textContent = `${r.units} 个单元 → ${r.run}`;
+    $('#runInfo').textContent = '最近运行：' + r.run;
+    await loadUnits();
+  } catch (e) { alert('运行失败：' + e); }
+  finally { btn.disabled = false; btn.textContent = '运行审核'; }
+}
+
+async function loadUnits() {
+  const r = await api('/api/units');
+  const units = r.units || [];
+  $('#unitRows').innerHTML = units.map(u => `
+    <tr class="click" onclick="showUnit('${u.id}')">
+      <td class="muted">${u.id.slice(0, 10)}…</td><td>${u.rule}</td>
+      <td><span class="tag ${u.label || 'error'}">${u.label || 'error'}</span></td>
+      <td>${u.evidence}</td>
+    </tr>`).join('') || '<tr><td colspan="4" class="muted">先运行一次审核</td></tr>';
+}
+
+async function showUnit(id) {
+  const d = await api('/api/unit?id=' + encodeURIComponent(id));
+  if (d.error) return;
+  const u = d.unit;
+  const ev = (u.evidence || []).map(e => `
+    <div class="card" style="margin:8px 0;padding:10px">
+      <div class="kv">
+        <div>材料</div><div>${e.material_id}</div>
+        <div>源页码</div><div>${e.page_index}</div>
+        <div>事实</div><div>${e.fact}</div>
+        <div>原文</div><div class="muted">${e.rule_quote || '-'}</div>
+      </div>
+    </div>`).join('') || '<div class="muted">无证据引用</div>';
+
+  const imgs = (d.materials || []).map(m => {
+    const box = (u.evidence || []).find(e => e.material_id === m.material_id && e.bbox);
+    const b = box ? box.bbox : null;
+    const overlay = b ? `<div class="box" style="left:${b[0]*100}%;top:${b[1]*100}%;width:${(b[2]-b[0])*100}%;height:${(b[3]-b[1])*100}%"></div>` : '';
+    return `<div style="margin:10px 0"><div class="muted">${m.role} · page ${m.page_index}</div>
+      <div class="stage"><img src="/assets/${m.relative_path}"/>${overlay}</div></div>`;
+  }).join('');
+
+  $('#unitDetail').innerHTML = `
+    <div class="row"><span class="tag ${u.label}">${u.label}</span>
+      <span class="pill">${u.applicability}</span>
+      <span class="muted">${u.reason_code}</span></div>
+    <p>${u.reason}</p>
+    <div class="kv"><div>规则</div><div>${d.rule.rule_id}@${d.rule.version}</div>
+      <div>原文</div><div class="muted">${d.rule.text}</div></div>
+    <h3 style="font-size:13px;margin:14px 0 6px">证据</h3>${ev}
+    <h3 style="font-size:13px;margin:14px 0 6px">材料</h3>${imgs}`;
+}
+
+async function loadVersions() {
+  const r = await api('/api/versions');
+  if (r.error) { $('#versionSummary').textContent = '先运行一次审核'; return; }
+  const c = r.counts;
+  $('#versionSummary').innerHTML = `
+    <div class="flexlist">
+      <span class="tag pass">正确 ${c.unchanged}</span>
+      <span class="tag reject">错误 ${c.new_error}</span>
+      <span class="tag">未判定 ${c.unknown}</span>
+      <span class="pill">活动版本：${r.active === 'candidate' ? '候选' : '基线'}</span>
+    </div>`;
+  $('#versionRows').innerHTML = (r.detail || []).map(d => `
+    <tr><td class="muted">${d.unit.slice(0,10)}…</td><td>${d.rule}</td><td>${d.gold}</td><td>${d.got}</td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">全部正确</td></tr>';
+}
+
+async function setActive(kind) {
+  await api('/api/activate', {kind});
+  $('#activeBadge').textContent = kind === 'candidate' ? '候选版本' : '基线';
+  await loadVersions();
+}
+
+function renderPlugins(enabled) {
+  $('#pluginBox').innerHTML = `
+    <div class="row" style="margin-bottom:10px">
+      <label><input type="checkbox" id="p-conclusion" ${enabled.conclusion ? 'checked' : ''}/> 结论质量（conclusion）</label>
+      <label><input type="checkbox" id="p-evidence" ${enabled.evidence ? 'checked' : ''}/> 证据依据（evidence）</label>
+      <button class="act" onclick="savePlugins()">保存配置</button>
+    </div>
+    <div class="row">
+      <button class="act ghost" onclick="runPlugin('conclusion')">运行结论插件</button>
+      <button class="act ghost" onclick="runPlugin('evidence')">运行证据插件</button>
+    </div>`;
+}
+
+async function savePlugins() {
+  const plugins = {conclusion: $('#p-conclusion').checked, evidence: $('#p-evidence').checked};
+  await api('/api/plugins', {plugins});
+  alert('已保存：' + JSON.stringify(plugins));
+}
+
+async function runPlugin(id) {
+  const enabled = $(`#p-${id}`).checked;
+  if (!enabled) return alert('该插件已禁用，不会执行');
+  const r = await api('/api/evaluate', {plugin: id});
+  $('#pluginReport').textContent = JSON.stringify(r, null, 2);
+}
+
+boot();
+</script>
+</body>
+</html>

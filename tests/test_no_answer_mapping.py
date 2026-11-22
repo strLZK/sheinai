@@ -24,7 +24,8 @@ PATTERNS = [
     (re.compile(r"\bQLAB-\d{6}\b"), "具体材料编号字面量"),
     (re.compile(r"\bEDU-\d{3}\b"), "具体型号字面量"),
     (re.compile(r"\b[usm][0-9a-f]{20,}\b"), "实体 ID 字面量"),
-    (re.compile(r"\b(references|audit_gold|reference_predictions)\b"), "读取参考答案"),
+    (re.compile(r"\b(audit_gold|reference_predictions|annotation_gold)\b"), "读取参考答案"),
+    (re.compile(r"references[/\\]"), "读取参考答案目录"),
 ]
 
 DECISION_ONLY = [

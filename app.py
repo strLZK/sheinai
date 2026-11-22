@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -17,7 +18,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from audit.build import compile_rules  # noqa: E402
+from audit.commands import annotate as annotate_cmd  # noqa: E402
+from audit.commands import evaluate as evaluate_cmd  # noqa: E402
 from audit.commands import infer as infer_cmd  # noqa: E402
+from audit.commands import iterate as iterate_cmd  # noqa: E402
 from audit.config import load_env  # noqa: E402
 
 
@@ -49,15 +53,43 @@ def cmd_infer(args) -> int:
 
 
 def cmd_annotate(args) -> int:
-    raise SystemExit("annotate: not implemented yet (P4)")
+    load_env(ROOT / ".env")
+    perceiver = _make_perceiver(args, Path(args.input))
+    stats = annotate_cmd.annotate(
+        Path(args.input), Path(args.targets), Path(args.artifacts), Path(args.out),
+        perceiver=perceiver, data_root=Path(args.data_root) if args.data_root else None,
+    )
+    print(f"annotated {stats['written']}/{stats['targets']} targets -> {args.out} "
+          f"(failed {stats['failed']})")
+    return 0
 
 
 def cmd_iterate(args) -> int:
-    raise SystemExit("iterate: not implemented yet (P4)")
+    report = iterate_cmd.iterate(
+        Path(args.base), Path(args.feedback), Path(args.input), Path(args.out))
+    print(f"iterate action={report['action']} decisions={len(report['decisions'])} -> {args.out}")
+    return 0
 
 
 def cmd_evaluate(args) -> int:
-    raise SystemExit("evaluate: not implemented yet (P4)")
+    report = evaluate_cmd.evaluate(
+        args.plugin, Path(args.inputs), Path(args.outputs), Path(args.references), Path(args.out))
+    metrics = report.get("metrics") or {}
+    print(f"plugin={report.get('plugin_id')} errors={len(report.get('errors') or [])} "
+          f"metrics={json.dumps(metrics, ensure_ascii=False)[:200]}")
+    return 0
+
+
+def _make_perceiver(args, input_path: Path):
+    if getattr(args, "perceiver", "null") != "vlm":
+        print("perceiver = null (no vision)")
+        return None
+    from audit.perceive.vlm import from_env
+
+    data_root = Path(args.data_root) if getattr(args, "data_root", None) else input_path.parent
+    perceiver = from_env(data_root, cache_dir=Path(args.cache) if getattr(args, "cache", None) else None)
+    print(f"perceiver = vlm ({perceiver.model})")
+    return perceiver
 
 
 def main(argv=None) -> int:
@@ -85,6 +117,9 @@ def main(argv=None) -> int:
     p.add_argument("--targets", required=True)
     p.add_argument("--artifacts", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--perceiver", choices=["null", "vlm"], default="null")
+    p.add_argument("--data-root", default=None)
+    p.add_argument("--cache", default=None)
     p.set_defaults(func=cmd_annotate)
 
     p = sub.add_parser("iterate")

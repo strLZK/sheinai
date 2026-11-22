@@ -1,0 +1,79 @@
+"""iterate 决策与引用索引的回归测试。"""
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from audit.build.citations import build_index, resolve  # noqa: E402
+from audit.build.policies import POLICIES  # noqa: E402
+from audit.commands.iterate import _cite, _judge  # noqa: E402
+
+ARTIFACT = {
+    "rule_text": "包装最长边不小于 100 毫米时，标签应印制或粘贴在外包装上。",
+    "policy": {"params": {"small_package_threshold_mm": 110}},
+}
+
+
+class IterateDecisions(unittest.TestCase):
+    def test_accept_when_proposal_matches_rule_text(self):
+        decision, _, patch = _judge({"teacher_proposal": "小包装阈值应为 100 mm。"}, ARTIFACT, {})
+        self.assertEqual(decision, "accept")
+        self.assertEqual(patch, {"param": "small_package_threshold_mm", "value": 100})
+
+    def test_reject_when_number_not_in_rule(self):
+        decision, reason, patch = _judge({"teacher_proposal": "建议把阈值改成 90 mm。"}, ARTIFACT, {})
+        self.assertEqual(decision, "reject")
+        self.assertIn("90", reason)
+        self.assertIsNone(patch)
+
+    def test_no_change_when_nothing_to_patch(self):
+        decision, _, patch = _judge({"teacher_proposal": "记得检查证明文件页码。"}, ARTIFACT, {})
+        self.assertEqual(decision, "no_change")
+        self.assertIsNone(patch)
+
+
+class CitationIndex(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        rules = [{"rule_id": "B001", "version": "3.0",
+                  "rule_text": "1. 第一个要求。\n2. 第二个要求。"},
+                 {"rule_id": "R014", "version": "3.0", "rule_text": "批次号须为日期加流水号。"}]
+        cls.index = build_index("总则第一段。\n\n总则第二段。", "补充一段。", rules)
+        real = ROOT / "O2_AI商品审核官_资料包" / "04_最小对接样例" / "rules.jsonl"
+        cls.real_index = {}
+        if real.exists():
+            rows = [json.loads(x) for x in real.read_text(encoding="utf-8").splitlines() if x.strip()]
+            cls.real_index = build_index("", "", rows)
+
+    def test_numbered_rule_split(self):
+        self.assertIn("B001@3.0#1", self.index)
+        self.assertIn("B001@3.0#2", self.index)
+
+    def test_resolve_and_hash(self):
+        text = resolve(self.index, "R014@3.0#1")
+        self.assertIn("批次号", text)
+        self.assertEqual(len(self.index["R014@3.0#1"]["sha256"]), 16)
+
+    def test_every_policy_has_a_resolvable_first_clause(self):
+        if not self.real_index:
+            self.skipTest("公开规则包不在预期位置")
+        for key, policy in POLICIES.items():
+            cite = f"{policy['rule_id']}@{policy['version']}#1"
+            self.assertIn(cite, self.real_index, f"{key} 缺少可解析的首条条款")
+
+    def test_relevant_citation_selection(self):
+        rules = [{"rule_id": "B001", "version": "3.0",
+                  "rule_text": "1. 型号字段。\n2. 包装最长边不小于 100 毫米。"}]
+        index = build_index("", "", rules)
+        cites = _cite(index, "B001", "3.0", "阈值应为 100 mm")
+        self.assertEqual(cites[0]["cite"], "B001@3.0#2")
+
+
+if __name__ == "__main__":
+    unittest.main()

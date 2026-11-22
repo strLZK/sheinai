@@ -1,0 +1,46 @@
+{
+  "job_id": "20261122-213457-infer-vlm",
+  "kind": "infer",
+  "created": 1795354497.7757509,
+  "status": "done",
+  "items": [
+    {
+      "id": "uc6adebe94d8dd1bbe360263760a4bdd0",
+      "status": "done",
+      "note": "",
+      "at": 1795354504.4857132
+    },
+    {
+      "id": "u6e8bf232b71ff6e70e628944fbad51ab",
+      "status": "done",
+      "note": "",
+      "at": 1795354510.9196262
+    },
+    {
+      "id": "u35a1478f37c0fa360b9c52dc0bffd9ec",
+      "status": "done",
+      "note": "",
+      "at": 1795354517.3695118
+    },
+    {
+      "id": "u5efbbe5106e7225571ac6ab3c4d0664a",
+      "status": "done",
+      "note": "",
+      "at": 1795354539.4149475
+    },
+    {
+      "id": "uacad3509c7458635ad08e059c417da11",
+      "status": "done",
+      "note": "",
+      "at": 1795354547.1645496
+    },
+    {
+      "id": "u3a3d5fd62ff5da3a356dc0298488938e",
+      "status": "done",
+      "note": "",
+      "at": 1795354553.6717048
+    }
+  ],
+  "updated": 1795354553.6717048,
+  "data_root": "perturb\\data\\occlude\\inputs"
+}

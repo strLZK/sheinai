@@ -13,3 +13,7 @@ eval/reports/
 .DS_Store
 perturb/data/
 perturb/out/
+tmp/
+ui/runs/
+ui/state.json
+ui/report-*.json

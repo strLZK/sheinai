@@ -17,6 +17,23 @@ from audit.protocol import PROTOCOL_VERSION, ContractError, input_errors, predic
 from audit.version.artifacts import read_jsonl, write_jsonl
 
 
+def load_citations(build_dir: Path) -> dict:
+    path = build_dir / "engine" / "citations.json"
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def quote_for(citations: dict, policy: dict, reason_code: str) -> str:
+    item = (policy.get("cite_map") or {}).get(reason_code, "#1")
+    cite = f"{policy['rule_id']}@{policy['version']}{item}"
+    entry = citations.get(cite)
+    if entry:
+        return entry["text"]
+    fallback = f"{policy['rule_id']}@{policy['version']}#1"
+    return citations.get(fallback, {}).get("text", "")
+
+
 def load_manifest(build_dir: Path) -> dict:
     path = build_dir / "artifact_manifest.json"
     if not path.exists():
@@ -58,14 +75,26 @@ def predict(task: dict, entry: dict, perceiver) -> dict:
 
 
 def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
-          data_root: Path | None = None) -> dict:
+          data_root: Path | None = None, job=None, stop=None) -> dict:
     index = load_manifest(build_dir)
+    citations = load_citations(build_dir)
     data_root = Path(data_root) if data_root else Path(input_path).parent
     if perceiver is None:
         perceiver = NullPerceiver()
     tasks = read_jsonl(input_path)
+
+    # 续跑：已完成的单元不重做，结果继续追加
+    done: set[str] = set()
+    if job is not None:
+        done |= job.done_ids()
+        if Path(out_path).exists():
+            done |= {r["audit_unit_id"] for r in read_jsonl(Path(out_path))}
     outputs = []
     for task in tasks:
+        if task["audit_unit_id"] in done:
+            continue
+        if stop is not None and stop.is_set():
+            break
         started = time.monotonic()
         key = f"{task['rule_id']}@{task['rule_version']}"
         entry = index.get(key)
@@ -92,7 +121,13 @@ def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
             )
         else:
             try:
-                row.update(predict(task, entry, perceiver))
+                predicted = predict(task, entry, perceiver)
+                if predicted.get("execution_status") == "completed" and predicted.get("evidence"):
+                    quote = quote_for(citations, entry["artifact"].get("policy") or {}, predicted["reason_code"])
+                    if quote:
+                        for ev in predicted["evidence"]:
+                            ev.setdefault("rule_quote", quote)
+                row.update(predicted)
             except Exception as exc:  # noqa: BLE001 —— 单单元失败不得污染批次
                 message = f"{type(exc).__name__}: {exc}"[:200]
                 row.update(
@@ -109,7 +144,15 @@ def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
         problems = prediction_errors(row, task, row["artifact_version"])
         if problems:
             raise ContractError(f"self-produced invalid prediction {row['audit_unit_id']}: {problems}")
-        outputs.append(row)
+        if job is not None:
+            from audit.jobs import append_jsonl
 
-    write_jsonl(out_path, outputs)
-    return {"units": len(outputs), "protocol": PROTOCOL_VERSION}
+            append_jsonl(Path(out_path), row)
+            job.mark(row["audit_unit_id"], "done")
+        else:
+            outputs.append(row)
+
+    if job is None:
+        write_jsonl(out_path, outputs)
+    return {"units": len(tasks), "written": len(done) + len(outputs) if job is not None else len(outputs),
+            "protocol": PROTOCOL_VERSION}
