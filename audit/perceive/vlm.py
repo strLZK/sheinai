@@ -1,0 +1,225 @@
+"""云 VLM 感知层：只做事实抽取，不做审核结论。
+
+与判定树的分工：
+  感知层回答“图上写着什么 / 能看到什么”
+  判定树回答“这些事实是否满足规则”
+这样规则改动不需要重新调 prompt，模型幻觉也不会直接变成业务结论。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from audit.perceive.base import Perception, ExtractedField
+
+PROMPT_TEMPLATE = """你是商品合规材料的事实抽取器。你只负责“读”，不负责“判”。
+
+任务：逐张图读出可见的字段行，并按需回答可见性判断。
+
+本次允许使用的字段 key（只能从这里选）：
+__FIELDS__
+
+__HINT__
+
+规则：
+1. value 只填字段值本身，不要把字段名带进去，不要翻译、不要补全、不要猜。
+2. 读不清就 readable=false、value 为空字符串。看不清绝不允许编造。
+3. 如果某个标签/证书区域**完整清晰可见**，但其中确实没有某个应有字段，
+   把它写进 missing_fields（这说明“不存在”，不是“看不清”）。
+   两者必须严格区分：看不清 → readable=false；看得清但没有 → missing_fields。
+4. material_id 必须原样使用我给出的 ID。
+5. 只输出 JSON，不要代码围栏，不要解释。
+
+输出格式：
+{"fields":[{"material_id":"...","key":"__FIRST_FIELD__","value":"...","readable":true,
+            "bbox":[x1,y1,x2,y2]}],
+ "missing_fields":[{"material_id":"...","key":"__FIRST_FIELD__"}],
+ "visual":{"tag_on_outer_package":true,"label_connected":false,"label_obstructed":false},
+ "void_material_ids":[]}
+
+visual 的含义（判不了就填 null，不要猜）：
+- tag_on_outer_package：承载“型号/材料编号”的那张标签，是否直接印制或粘贴在外包装本体上
+- label_connected：若使用了附签（脱离包装的标签），图中能否看出它与包装/商品的连接关系
+- label_obstructed：承载字段的标签区域是否有遮挡物、覆盖色块、反光或阴影，
+  导致某些字确实看不见。有遮挡填 true，完全清楚填 false，判断不了填 null。
+  注意：字段“没印上去”和字段“被挡住”是两件事，前者不属于遮挡。
+__EXTRA_VISUAL__
+bbox 为整图归一化坐标 0~1；不确定就省略该字段。
+"""
+
+DEFAULT_FIELDS = ["型号", "材料编号", "覆盖型号", "有效起始日", "有效截止日"]
+
+
+def build_prompt(policy: dict | None) -> str:
+    spec = (policy or {}).get("extract") or {}
+    fields = spec.get("fields") or DEFAULT_FIELDS
+    visual = spec.get("visual") or []
+    extra = "".join(f"- {v}\n" for v in visual)
+    return (PROMPT_TEMPLATE
+            .replace("__FIELDS__", "、".join(fields))
+            .replace("__FIRST_FIELD__", fields[0])
+            .replace("__HINT__", spec.get("hint", ""))
+            .replace("__EXTRA_VISUAL__", extra))
+
+
+class ModelError(RuntimeError):
+    pass
+
+
+class VlmPerceiver:
+    def __init__(self, base_url: str, api_key: str, model: str, data_root: Path,
+                 cache_dir: Path | None = None, timeout: int = 180, retries: int = 1):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.data_root = Path(data_root)
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self.timeout = timeout
+        self.retries = retries
+
+    # ---- 基础设施 ----
+
+    def _cache_path(self, task: dict, prompt: str, blobs: list[bytes]) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        h = hashlib.sha256()
+        h.update(self.model.encode())
+        h.update(prompt.encode())
+        h.update(task["rule_id"].encode())
+        h.update(task["rule_version"].encode())
+        h.update(json.dumps(task.get("metadata"), ensure_ascii=False, sort_keys=True).encode())
+        h.update(str(task.get("review_date", "")).encode())
+        for b in blobs:
+            h.update(hashlib.sha256(b).digest())
+        return self.cache_dir / f"{h.hexdigest()[:32]}.json"
+
+    def _post(self, payload: dict) -> dict:
+        req = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + self.api_key},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")[:400]
+            raise ModelError(f"http_{exc.code}: {body}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ModelError(f"{type(exc).__name__}: {exc}") from exc
+
+    @staticmethod
+    def _parse(raw: str) -> dict:
+        text = raw.strip()
+        if text.startswith("```"):
+            text = text.split("```")[1]
+            text = text.removeprefix("json").strip()
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("no JSON object in response")
+        return json.loads(text[start:end + 1])
+
+    # ---- 主流程 ----
+
+    def read(self, task: dict, policy: dict) -> Perception:
+        prompt = build_prompt(policy)
+        meta = {k: v for k, v in task["metadata"].items() if k != "material_context"}
+        context = ("任务上下文（只读，用于判断本条规则关心什么）：\n"
+                   + json.dumps(meta, ensure_ascii=False)
+                   + f"\n审核基准日期：{task['review_date']}")
+        content: list[dict] = [{"type": "text", "text": prompt},
+                               {"type": "text", "text": context}]
+        blobs: list[bytes] = []
+        for m in task["materials"]:
+            path = (self.data_root / m["relative_path"]).resolve()
+            if not path.exists():
+                raise ModelError(f"material_missing: {m['relative_path']}")
+            raw = path.read_bytes()
+            blobs.append(raw)
+            b64 = base64.b64encode(raw).decode()
+            content.append({"type": "text",
+                            "text": f"material_id={m['material_id']} role={m['role']} page={m['page_index']}"})
+            content.append({"type": "image_url",
+                            "image_url": {"url": f"data:{m['media_type']};base64,{b64}"}})
+
+        cache = self._cache_path(task, prompt, blobs)
+        if cache and cache.exists():
+            data = json.loads(cache.read_text(encoding="utf-8"))
+        else:
+            payload = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": content}],
+                "temperature": 0,
+                "max_tokens": 2048,
+                "enable_thinking": False,
+            }
+            last_err = None
+            data = None
+            for attempt in range(self.retries + 1):
+                obj = self._post(payload)
+                raw = obj["choices"][0]["message"]["content"] or ""
+                try:
+                    data = self._parse(raw)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    if attempt >= self.retries:
+                        raise ModelError(f"unparseable_model_output: {exc}") from exc
+            if cache and data is not None:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        fields = []
+        mid_page = {m["material_id"]: m["page_index"] for m in task["materials"]}
+        for f in data.get("fields", []):
+            if not isinstance(f, dict) or not f.get("key"):
+                continue
+            bbox = f.get("bbox")
+            if not (isinstance(bbox, list) and len(bbox) == 4
+                    and all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in bbox)):
+                bbox = None
+            mid = str(f.get("material_id", ""))
+            fields.append(ExtractedField(
+                material_id=mid,
+                page_index=int(mid_page.get(mid, 1)),
+                key=str(f["key"]),
+                value=(str(f.get("value")) if f.get("value") not in (None, "") else None),
+                readable=bool(f.get("readable", True)),
+                bbox=tuple(bbox) if bbox else None,
+            ))
+
+        visual = {}
+        for k, v in (data.get("visual") or {}).items():
+            visual[str(k)] = v if isinstance(v, bool) else None
+        for mid in data.get("void_material_ids") or []:
+            visual[f"void:{mid}"] = True
+
+        # 材料上下文比模型猜测更可靠：标签若读自“包装面实拍”，即视为直接位于外包装上
+        ctx = (task["metadata"].get("material_context") or {})
+        if visual.get("tag_on_outer_package") is None:
+            for f in fields:
+                c = ctx.get(f.material_id) or {}
+                if f.key == "型号" and c.get("face_id") and c.get("source_type") == "photo":
+                    visual["tag_on_outer_package"] = True
+                    break
+
+        absent = {(str(x.get("material_id", "")), str(x.get("key", "")))
+                  for x in (data.get("missing_fields") or []) if isinstance(x, dict) and x.get("key")}
+        unreadable = {(f.material_id, f.key) for f in fields if not f.readable}
+
+        return Perception(fields=fields, visual=visual, unreadable=unreadable, absent=absent)
+
+
+def from_env(data_root: Path, cache_dir: Path | None = None) -> VlmPerceiver:
+    key = os.environ.get("apikey") or os.environ.get("OPENAI_API_KEY")
+    base = os.environ.get("base_url") or os.environ.get("OPENAI_BASE_URL")
+    model = os.environ.get("model_name") or os.environ.get("OPENAI_MODEL")
+    if not (key and base and model):
+        raise ModelError("model_not_configured: need apikey / base_url / model_name")
+    return VlmPerceiver(base, key, model, data_root, cache_dir)

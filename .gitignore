@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+out/
+build/
+cand/
+eval/reports/
+*.trace.jsonl
+.DS_Store
+perturb/data/
+perturb/out/
