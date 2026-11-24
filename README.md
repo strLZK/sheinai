@@ -67,7 +67,7 @@ python ui/server.py --port 8765   # http://127.0.0.1:8765
 | `eval/` | 本地评分（复用官方校验器） |
 | `ui/` | 单页控制台 |
 | `perturb/` | 六种扰动集与对照脚本 |
-| `tests/` | 84 项回归测试 |
+| `tests/` | 85 项回归测试 |
 | `vendor/protocol/` | 官方校验器（逐字节拷贝） |
 
 ## 模型与密钥

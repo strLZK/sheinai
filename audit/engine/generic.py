@@ -157,9 +157,13 @@ def t_same_material(ctx: Ctx, chk: dict):
                 return "fail", "fields_split", "型号与材料编号分属不同标签，不满足“同一张标签”。", []
             return "unknown", "label_relation_unclear", "标签条目无法与字段对应，不能认定同一标签。", []
 
-    # 程序二次校验 ②：没有枚举时，标签数量 > 1 不足以认定“同一标签”
-    if not label_ok and count_known and count > 1:
-        return "unknown", "multiple_labels", f"图中存在 {count} 张标签，无法确认两字段在同一张。", []
+    # 程序二次校验 ②：没有枚举时，数量必须与“已读出字段”自洽
+    if not label_ok and count_known:
+        if count == 0:
+            return ("unknown", "label_signal_conflict",
+                    "计数为 0，但已读出型号/材料编号，信号自相矛盾。", [])
+        if count > 1:
+            return "unknown", "multiple_labels", f"图中存在 {count} 张标签，无法确认两字段在同一张。", []
 
     # 程序二次校验 ③：单框包含性（保留，作为辅助）
     label_box = ctx.percept.visual.get("label_bbox")

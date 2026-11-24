@@ -71,6 +71,7 @@ def annotate(input_path: Path, targets_path: Path, build_dir: Path, out_path: Pa
             "usage_total_tokens": usage,
             "bbox_only_calls": sum(1 for c in calls if c.get("kind") == "bbox"),
             "raw": (calls[0].get("raw") or "")[:2000] if calls else "",
+            "raw_reads": [str(c.get("raw") or "")[:1000] for c in calls if c.get("kind") == "read"],
             "raw_bbox": [str(c.get("raw") or "")[:500] for c in calls if c.get("kind") == "bbox"],
             "error": error,
         })

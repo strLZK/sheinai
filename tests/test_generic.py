@@ -119,6 +119,12 @@ class SameLabel(unittest.TestCase):
                                "label_count": 2})
         self.assertEqual(run("R021", task("R021"), p).reason_code, "multiple_labels")
 
+    def test_label_count_zero_conflicts(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9"), F("m1", 1, "材料编号", "QLAB-1")],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "label_count": 0})
+        self.assertEqual(run("R021", task("R021"), p).reason_code, "label_signal_conflict")
+
     def test_labels_single_entry_passes(self):
         p = Perception(fields=[F("m1", 1, "型号", "EDU-9"), F("m1", 1, "材料编号", "QLAB-1")],
                        visual={"fields_on_same_label": True, "tag_boundary_clear": True,

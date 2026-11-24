@@ -335,7 +335,8 @@ data/               公开集（只读）
 | 11.23 | iterate 决策归因细分（6 类 reason_code） | 实测：accept / reject / defer / already_implemented / already_satisfied |
 | 11.23 | 二次 review 修复 | labels/label_count 复核、证据页按 run 取版本、cache 带 raw、bbox 聚焦兜底、台账口径固定 |
 | 11.23 | 最终全量刷新（清缓存重跑） | 64/64 trace 带 raw+usage；Q=0.989；报告 7 页 |
-| 11.24 | 加固：label 信号自洽 + bbox 调用入账 | 枚举/计数矛盾→ambiguous；标注 trace 记录 bbox_only 调用与用量 |
+| 11.24 | 加固：label 信号自洽 + bbox 调用入账 | 枚举/计数矛盾（含 count=0）→ambiguous；标注 trace 记录 bbox 调用、全部 read raw |
+| 11.24 | 同源复跑（缓存全命中，零调用） | 预测/两份 trace/评测报告/台账/包 均晚于最终代码 |
 
 记录一条踩坑：零感知时把“已提交但未读”判成“未提交证明文件”，会误撞 reject 真值（Q 假性 0.184）。已修正为“不可读 → applicable+ambiguous”。
 
