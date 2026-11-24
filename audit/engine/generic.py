@@ -133,6 +133,47 @@ def t_same_material(ctx: Ctx, chk: dict):
         return "unknown", "field_unreadable", f"无法同时读出：{'、'.join(missing)}。", []
     if same_label is None and chk.get("same_label_key"):
         return "unknown", "label_relation_unclear", "无法确认两个字段是否位于同一张标签内。", []
+
+    # 程序二次校验 ①：逐标签枚举。两个字段必须落在同一个 entry 内；
+    # 并且枚举数与 label_count 必须自洽，否则视为“证据不足”。
+    label_ok = False
+    count = ctx.percept.visual.get("label_count")
+    count_known = isinstance(count, int) and count >= 0
+    labels = ctx.percept.visual.get("labels")
+    if isinstance(labels, list) and labels:
+        def _has(entry, key):
+            return isinstance(entry, dict) and key in (entry.get("keys") or [])
+
+        both = [e for e in labels if _has(e, "型号") and _has(e, "材料编号")]
+        if both:
+            if count_known and count != len(labels):
+                return ("unknown", "label_signal_conflict",
+                        f"标签枚举 {len(labels)} 张、计数为 {count} 张，模型信号自相矛盾。", [])
+            label_ok = True
+        else:
+            has_model = any(_has(e, "型号") for e in labels)
+            has_number = any(_has(e, "材料编号") for e in labels)
+            if has_model and has_number:
+                return "fail", "fields_split", "型号与材料编号分属不同标签，不满足“同一张标签”。", []
+            return "unknown", "label_relation_unclear", "标签条目无法与字段对应，不能认定同一标签。", []
+
+    # 程序二次校验 ②：没有枚举时，标签数量 > 1 不足以认定“同一标签”
+    if not label_ok and count_known and count > 1:
+        return "unknown", "multiple_labels", f"图中存在 {count} 张标签，无法确认两字段在同一张。", []
+
+    # 程序二次校验 ③：单框包含性（保留，作为辅助）
+    label_box = ctx.percept.visual.get("label_bbox")
+    if isinstance(label_box, list) and len(label_box) == 4:
+        for k in keys:
+            f = ctx.percept.get(k)
+            if f is None or f.bbox is None:
+                continue
+            x1, y1, x2, y2 = f.bbox
+            lx1, ly1, lx2, ly2 = label_box
+            margin = 0.02
+            if not (lx1 - margin <= x1 and x2 <= lx2 + margin
+                    and ly1 - margin <= y1 and y2 <= ly2 + margin):
+                return "unknown", "label_bbox_mismatch", "字段框不在模型给出的标签区域内，同一标签关系不可靠。", []
     if chk.get("boundary_key") and ctx.percept.visual.get(chk["boundary_key"]) is not True:
         return "unknown", "boundary_unclear", "标签边界不可辨认，无法确认是否同一张可辨认边界的标签。", []
     first = next(iter(groups.values()))

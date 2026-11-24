@@ -328,6 +328,14 @@ data/               公开集（只读）
 | 11.22 | 单页 UI（5 入口 + 16 项操作） | 规则/构建/证据/版本/插件五页可操作；重启后状态保持 |
 | 11.22 | 中断恢复（任务状态机 + 增量落盘） | 杀进程后重启续跑：3/6 → 6/6，0 重复；**16/16 全覆盖** |
 | 11.22 | 提交材料（说明单 / 正文 / AI 记录） | 方案报告 7 页（前 2 页为说明单）；AI 记录仅 Word |
+| 11.23 | P0 修复：版本库 + 激活绑定 + 基线只读 | 激活候选后输出 `artifact_version=87b1…`；回滚后 `9266…` |
+| 11.23 | trace / 台账 / 模型声明 | 64 条 trace（cache_hit 100%）；台账 60 行；runtime 内嵌 `model_declaration` |
+| 11.23 | run-vs-run 比较（子进程读真值） | 修复 0 / 新增 0 / 都对 16 / 都错 48 |
+| 11.23 | 打包脚本 + README + 依赖说明 | 148 个文件 / 1.2 MB，不含 `.env`，含 trace 与台账 |
+| 11.23 | iterate 决策归因细分（6 类 reason_code） | 实测：accept / reject / defer / already_implemented / already_satisfied |
+| 11.23 | 二次 review 修复 | labels/label_count 复核、证据页按 run 取版本、cache 带 raw、bbox 聚焦兜底、台账口径固定 |
+| 11.23 | 最终全量刷新（清缓存重跑） | 64/64 trace 带 raw+usage；Q=0.989；报告 7 页 |
+| 11.24 | 加固：label 信号自洽 + bbox 调用入账 | 枚举/计数矛盾→ambiguous；标注 trace 记录 bbox_only 调用与用量 |
 
 记录一条踩坑：零感知时把“已提交但未读”判成“未提交证明文件”，会误撞 reject 真值（Q 假性 0.184）。已修正为“不可读 → applicable+ambiguous”。
 

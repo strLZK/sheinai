@@ -166,17 +166,24 @@
       <div class="sub">按公开标签统计修复 / 新增错误 / 未变化；激活或回滚活动版本。</div>
       <div class="card">
         <div class="row">
-          <button class="act" onclick="loadVersions()">刷新比较</button>
-          <button class="act ghost" onclick="setActive('candidate')">激活候选</button>
-          <button class="act ghost" onclick="setActive('baseline')">回滚基线</button>
+          <button class="act" onclick="loadVersions()">刷新</button>
+          <button class="act ghost" onclick="rollback()">回滚基线</button>
         </div>
       </div>
-      <div class="card" id="versionSummary"><span class="muted">尚未比较</span></div>
       <div class="card">
         <table>
-          <thead><tr><th>单元</th><th>规则</th><th>真值</th><th>当前输出</th></tr></thead>
-          <tbody id="versionRows"></tbody>
+          <thead><tr><th>版本</th><th>产物数</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="versionList"></tbody>
         </table>
+      </div>
+      <div class="card">
+        <div class="row">
+          <select id="baseRun"></select>
+          <select id="candRun"></select>
+          <button class="act" onclick="compareRuns()">比较两次运行</button>
+          <span class="pill" id="compareInfo">—</span>
+        </div>
+        <div id="versionSummary" style="margin-top:10px"></div>
       </div>
     </section>
 
@@ -216,7 +223,8 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
 
 async function boot() {
   const st = await api('/api/state');
-  $('#activeBadge').textContent = st.active === 'candidate' ? '候选版本' : '基线';
+  $('#activeBadge').textContent = (st.active_version && st.active_version !== st.baseline_version)
+    ? '候选版本' : '基线';
   $('#runInfo').textContent = st.last_infer ? ('最近运行：' + st.last_infer) : '未运行';
   renderPlugins(st.plugins || {});
   await importRules();
@@ -376,25 +384,51 @@ async function showUnit(id) {
 }
 
 async function loadVersions() {
-  const r = await api('/api/versions');
-  if (r.error) { $('#versionSummary').textContent = '先运行一次审核'; return; }
-  const c = r.counts;
-  $('#versionSummary').innerHTML = `
-    <div class="flexlist">
-      <span class="tag pass">正确 ${c.unchanged}</span>
-      <span class="tag reject">错误 ${c.new_error}</span>
-      <span class="tag">未判定 ${c.unknown}</span>
-      <span class="pill">活动版本：${r.active === 'candidate' ? '候选' : '基线'}</span>
-    </div>`;
-  $('#versionRows').innerHTML = (r.detail || []).map(d => `
-    <tr><td class="muted">${d.unit.slice(0,10)}…</td><td>${d.rule}</td><td>${d.gold}</td><td>${d.got}</td></tr>`).join('')
-    || '<tr><td colspan="4" class="muted">全部正确</td></tr>';
+  const v = await api('/api/versions');
+  if (v.error) { $('#versionSummary').textContent = v.error; return; }
+  $('#versionList').innerHTML = (v.versions || []).map(x => `
+    <tr>
+      <td>${x.id}${x.baseline ? ' <span class="tag">基线</span>' : ''}</td>
+      <td>${x.entries}</td>
+      <td>${x.active ? '<span class="tag pass">活动</span>' : '<span class="tag">未激活</span>'}</td>
+      <td><button class="act sm" ${x.active ? 'disabled' : ''} onclick="activateVersion('${x.id}')">激活</button></td>
+    </tr>`).join('') || '<tr><td colspan="4" class="muted">暂无版本</td></tr>';
+
+  const r = await api('/api/runs');
+  const opts = (r.runs || []).map(x => `<option value="${x.run}">${x.run}（${x.units}）</option>`).join('');
+  $('#baseRun').innerHTML = opts;
+  $('#candRun').innerHTML = opts;
+  if ((r.runs || []).length > 1) {
+    $('#candRun').value = r.runs[0].run;
+    $('#baseRun').value = r.runs[1].run;
+  }
 }
 
-async function setActive(kind) {
-  await api('/api/activate', {kind});
-  $('#activeBadge').textContent = kind === 'candidate' ? '候选版本' : '基线';
+async function activateVersion(id) {
+  await api('/api/activate', {version: id});
   await loadVersions();
+  const st = await api('/api/state');
+  $('#activeBadge').textContent = st.active_version === st.baseline_version ? '基线' : '候选版本';
+}
+
+async function rollback() {
+  await api('/api/rollback', {});
+  await loadVersions();
+  $('#activeBadge').textContent = '基线';
+}
+
+async function compareRuns() {
+  const b = $('#baseRun').value, c = $('#candRun').value;
+  if (!b || !c) return alert('先跑两次审核');
+  const d = await api(`/api/compare?baseline=${encodeURIComponent(b)}&candidate=${encodeURIComponent(c)}`);
+  if (d.error) return alert(d.error);
+  const n = d.counts;
+  $('#compareInfo').textContent = `${b} → ${c}`;
+  $('#versionSummary').innerHTML = `<div class="flexlist">
+      <span class="tag pass">修复 ${n.fixed}</span>
+      <span class="tag reject">新增错误 ${n.new_error}</span>
+      <span class="tag">两次都对 ${n.unchanged}</span>
+      <span class="tag">两次都错 ${n.both_wrong}</span></div>`;
 }
 
 function renderPlugins(enabled) {

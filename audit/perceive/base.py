@@ -35,6 +35,8 @@ class Perception:
     unreadable: set[tuple[str, str]] = field(default_factory=set)
     # 区域完整可见、但确认该字段不存在（→ reject），与不可读严格区分
     absent: set[tuple[str, str]] = field(default_factory=set)
+    # 本次感知的调用轨迹（raw / usage / cache_hit / attempts），供 trace 落盘
+    meta: dict = field(default_factory=dict)
 
     def by_key(self, key: str) -> list[ExtractedField]:
         return [f for f in self.fields if f.key == key]

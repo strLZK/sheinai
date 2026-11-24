@@ -92,6 +92,57 @@ class SameLabel(unittest.TestCase):
                        visual={"fields_on_same_label": True, "tag_boundary_clear": None})
         self.assertEqual(run("R021", task("R021"), p).label, "ambiguous")
 
+    def test_label_bbox_confirms_same_label(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9", bbox=(0.2, 0.2, 0.4, 0.3)),
+                               F("m1", 1, "材料编号", "QLAB-1", bbox=(0.2, 0.35, 0.4, 0.45))],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "label_bbox": [0.15, 0.15, 0.5, 0.5]})
+        self.assertEqual(run("R021", task("R021"), p).label, "pass")
+
+    def test_label_bbox_mismatch_downgrades(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9", bbox=(0.6, 0.2, 0.8, 0.3)),
+                               F("m1", 1, "材料编号", "QLAB-1", bbox=(0.2, 0.35, 0.4, 0.45))],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "label_bbox": [0.15, 0.15, 0.5, 0.5]})
+        self.assertEqual(run("R021", task("R021"), p).reason_code, "label_bbox_mismatch")
+
+    def test_labels_split_across_entries_rejects(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9"), F("m1", 1, "材料编号", "QLAB-1")],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "labels": [{"bbox": [0.1, 0.1, 0.5, 0.3], "keys": ["型号"]},
+                                          {"bbox": [0.1, 0.4, 0.5, 0.6], "keys": ["材料编号"]}]})
+        self.assertEqual(run("R021", task("R021"), p).reason_code, "fields_split")
+
+    def test_multiple_labels_downgrades(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9"), F("m1", 1, "材料编号", "QLAB-1")],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "label_count": 2})
+        self.assertEqual(run("R021", task("R021"), p).reason_code, "multiple_labels")
+
+    def test_labels_single_entry_passes(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9"), F("m1", 1, "材料编号", "QLAB-1")],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "labels": [{"bbox": [0.1, 0.1, 0.6, 0.6],
+                                           "keys": ["型号", "材料编号"]}]})
+        self.assertEqual(run("R021", task("R021"), p).label, "pass")
+
+    def test_labels_and_count_conflict_downgrades(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9"), F("m1", 1, "材料编号", "QLAB-1")],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "label_count": 2,
+                               "labels": [{"bbox": [0.1, 0.1, 0.6, 0.6],
+                                           "keys": ["型号", "材料编号"]}]})
+        self.assertEqual(run("R021", task("R021"), p).reason_code, "label_signal_conflict")
+
+    def test_second_label_without_fields_is_fine(self):
+        p = Perception(fields=[F("m1", 1, "型号", "EDU-9"), F("m1", 1, "材料编号", "QLAB-1")],
+                       visual={"fields_on_same_label": True, "tag_boundary_clear": True,
+                               "label_count": 2,
+                               "labels": [{"bbox": [0.1, 0.1, 0.6, 0.6],
+                                           "keys": ["型号", "材料编号"]},
+                                          {"bbox": [0.7, 0.1, 0.9, 0.3], "keys": []}]})
+        self.assertEqual(run("R021", task("R021"), p).label, "pass")
+
 
 class Language(unittest.TestCase):
     def test_exact_case_required(self):

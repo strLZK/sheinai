@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
 STATE = ROOT / "ui" / "state.json"
 RUNS = ROOT / "ui" / "runs"
 JOBS_DIR = ROOT / "ui" / "jobs"
+VERSIONS = ROOT / "ui" / "versions"
 DEFAULT_RULES = ROOT / "O2_AI商品审核官_资料包" / "04_最小对接样例" / "rules.jsonl"
 DEFAULT_CONFIG = ROOT / "O2_AI商品审核官_资料包" / "04_最小对接样例" / "config.json"
 DEFAULT_DATA = ROOT / "O2_AI商品审核官_资料包" / "03_公开开发集" / "inputs"
@@ -75,6 +76,73 @@ def latest_run(state: dict) -> Path | None:
     return RUNS / run if run else None
 
 
+# ---------------------------------------------------------------- 版本库
+
+def ensure_baseline() -> str:
+    """baseline 只创建一次，之后只读。"""
+    state = load_state()
+    vid = state.get("baseline_version")
+    if vid and (VERSIONS / vid / "artifact_manifest.json").exists():
+        return vid
+    VERSIONS.mkdir(parents=True, exist_ok=True)
+    vid = "baseline"
+    dst = VERSIONS / vid
+    if dst.exists():
+        shutil.rmtree(dst)
+    if (BUILD / "artifact_manifest.json").exists():
+        shutil.copytree(BUILD, dst)
+    else:
+        from audit.build import compile_rules
+        compile_rules.build(DEFAULT_RULES, DEFAULT_CONFIG, dst, force=True)
+    state["baseline_version"] = vid
+    state["active_version"] = vid
+    save_state(state)
+    return vid
+
+
+def active_version() -> tuple[str, Path]:
+    state = load_state()
+    vid = state.get("active_version")
+    if not vid or not (VERSIONS / vid / "artifact_manifest.json").exists():
+        vid = ensure_baseline()
+    return vid, VERSIONS / vid
+
+
+def new_version(label: str, source: Path | None = None) -> tuple[str, Path]:
+    """从零构建或复制出一个新版本目录；绝不覆盖已有版本。"""
+    VERSIONS.mkdir(parents=True, exist_ok=True)
+    vid = time.strftime("%Y%m%d-%H%M%S") + "-" + label
+    dst = VERSIONS / vid
+    if dst.exists():
+        raise FileExistsError(vid)
+    if source is not None:
+        shutil.copytree(source, dst)
+    else:
+        from audit.build import compile_rules
+        compile_rules.build(DEFAULT_RULES, DEFAULT_CONFIG, dst, force=True)
+    return vid, dst
+
+
+def set_active(vid: str) -> dict:
+    if not (VERSIONS / vid / "artifact_manifest.json").exists():
+        return {"error": "version_not_found", "version": vid}
+    state = load_state()
+    state["active_version"] = vid
+    save_state(state)
+    return {"active": vid}
+
+
+def working_version() -> tuple[str, Path]:
+    """单条构建等工作动作落在工作版本上；若当前是 baseline，先复制出来。"""
+    vid, path = active_version()
+    state = load_state()
+    if vid == state.get("baseline_version"):
+        vid2, path2 = new_version("work", source=path)
+        set_active(vid2)
+        return vid2, path2
+    return vid, path
+
+
 # ---------------------------------------------------------------- 业务动作
 
 def import_rules(path: Path) -> dict:
@@ -106,31 +174,32 @@ def import_rules(path: Path) -> dict:
 
 def build_one(rule_id: str | None, version: str | None) -> dict:
     from audit.build import compile_rules
-    from audit.version.artifacts import read_jsonl, write_json, content_version
+    from audit.version.artifacts import content_version, manifest_entry, read_jsonl, write_json
 
-    manifest_path = BUILD / "artifact_manifest.json"
+    vid, adir = working_version()
+    manifest_path = adir / "artifact_manifest.json"
     if not manifest_path.exists():
-        compile_rules.build(DEFAULT_RULES, DEFAULT_CONFIG, BUILD, force=True)
+        return {"ok": False, "error": "version_manifest_missing"}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     rules = read_jsonl(DEFAULT_RULES)
     target = [r for r in rules if r["rule_id"] == rule_id and (version is None or r["version"] == version)]
     if not target:
         return {"ok": False, "error": "rule_not_found"}
-    runtime = json.loads((BUILD / "engine" / "runtime.json").read_text(encoding="utf-8"))
+    runtime = json.loads((adir / "engine" / "runtime.json").read_text(encoding="utf-8"))
     runtime_sha = content_version(runtime)
     for row in target:
         compiled = compile_rules.compile_rule(row)
         compiled["runtime_sha256"] = runtime_sha
         rel = f"engine/rules/{compiled['rule_id']}@{compiled['version']}.json"
-        write_json(BUILD / rel, compiled)
-        from audit.version.artifacts import manifest_entry
+        write_json(adir / rel, compiled)
         entry = manifest_entry(compiled["rule_id"], compiled["version"],
-                               compiled["artifact_version"], rel, BUILD)
+                               compiled["artifact_version"], rel, adir)
         manifest["entries"] = [e for e in manifest["entries"]
                                if not (e["rule_id"] == compiled["rule_id"]
                                        and e["rule_version"] == compiled["version"])] + [entry]
     write_json(manifest_path, manifest)
-    return {"ok": True, "built": len(target), "rules": [f"{r['rule_id']}@{r['version']}" for r in target]}
+    return {"ok": True, "built": len(target), "version": vid,
+            "rules": [f"{r['rule_id']}@{r['version']}" for r in target]}
 
 
 def run_infer(perceiver: str, limit: int) -> dict:
@@ -139,6 +208,7 @@ def run_infer(perceiver: str, limit: int) -> dict:
 
     load_env(ROOT / ".env")
     RUNS.mkdir(parents=True, exist_ok=True)
+    vid, adir = active_version()
     name = time.strftime("%Y%m%d-%H%M%S") + f"-{perceiver}"
     out = RUNS / f"{name}.jsonl"
     tasks = rows(DEFAULT_DATA / "audit_inputs.jsonl")[:limit] if limit else rows(DEFAULT_DATA / "audit_inputs.jsonl")
@@ -149,8 +219,32 @@ def run_infer(perceiver: str, limit: int) -> dict:
         from audit.perceive.vlm import from_env
 
         perceiver_obj = from_env(DEFAULT_DATA, cache_dir=ROOT / "out" / "cache")
-    infer(tmp_input, BUILD, out, perceiver=perceiver_obj, data_root=DEFAULT_DATA)
-    return {"run": out.name, "units": len(tasks), "path": str(out.relative_to(ROOT))}
+    infer(tmp_input, adir, out, perceiver=perceiver_obj, data_root=DEFAULT_DATA)
+    state = load_state()
+    state.setdefault("run_versions", {})[out.name] = vid
+    save_state(state)
+    return {"run": out.name, "units": len(tasks), "version": vid,
+            "path": str(out.relative_to(ROOT))}
+
+
+def version_dir_for_run(run: Path, preds: list[dict]) -> Path:
+    """按 run 找它实际使用的产物目录：先查记录，再用 artifact_version 反查。"""
+    state = load_state()
+    vid = (state.get("run_versions") or {}).get(run.name)
+    if vid and (VERSIONS / vid / "artifact_manifest.json").exists():
+        return VERSIONS / vid
+    want = {f"{p.get('rule_id')}@{p.get('rule_version')}": p.get("artifact_version") for p in preds}
+    best, best_hits = None, -1
+    for d in VERSIONS.iterdir():
+        mp = d / "artifact_manifest.json"
+        if not mp.exists():
+            continue
+        entries = json.loads(mp.read_text(encoding="utf-8")).get("entries", [])
+        hits = sum(1 for e in entries
+                   if want.get(f"{e['rule_id']}@{e['rule_version']}") == e["artifact_version"])
+        if hits > best_hits:
+            best, best_hits = d, hits
+    return best or active_version()[1]
 
 
 def unit_detail(unit_id: str) -> dict:
@@ -162,47 +256,83 @@ def unit_detail(unit_id: str) -> dict:
     if unit_id not in preds:
         return {"error": "unit_not_found"}
     task = next((t for t in rows(DEFAULT_DATA / "audit_inputs.jsonl") if t["audit_unit_id"] == unit_id), None)
+    adir = version_dir_for_run(run, list(preds.values()))
     artifacts = {}
-    for p in (BUILD / "engine" / "rules").glob("*.json"):
+    for p in (adir / "engine" / "rules").glob("*.json"):
         a = json.loads(p.read_text(encoding="utf-8"))
         artifacts[f"{a['rule_id']}@{a['version']}"] = a
     key = f"{task['rule_id']}@{task['rule_version']}"
     artifact = artifacts.get(key, {})
-    citations_path = BUILD / "engine" / "citations.json"
+    citations_path = adir / "engine" / "citations.json"
     citations = json.loads(citations_path.read_text(encoding="utf-8")) if citations_path.exists() else {}
     cite_entry = citations.get(f"{key}#1", {})
     return {
         "unit": preds[unit_id],
         "task": task,
+        "version": adir.name,
         "rule": {"rule_id": task["rule_id"], "version": task["rule_version"],
                  "text": artifact.get("rule_text", ""), "citation": cite_entry},
         "materials": task["materials"],
     }
 
 
-def versions() -> dict:
+def list_versions() -> dict:
+    ensure_baseline()
     state = load_state()
-    run = latest_run(state)
-    if not run or not run.exists():
-        return {"error": "no_run"}
-    preds = rows(run)
-    gold = {g["audit_unit_id"]: g for g in rows(DEFAULT_GOLD)}
-    counts = {"fixed": 0, "new_error": 0, "unchanged": 0, "unknown": 0}
-    detail = []
-    for p in preds:
-        g = gold.get(p["audit_unit_id"])
-        if not g:
-            counts["unknown"] += 1
+    items = []
+    for d in sorted(VERSIONS.iterdir()):
+        manifest_path = d / "artifact_manifest.json"
+        if not manifest_path.exists():
             continue
-        ok = p.get("label") == g["label"] and p.get("applicability") == g["applicability"]
-        if ok:
-            counts["unchanged"] += 1
-        else:
-            counts["new_error"] += 1
-            detail.append({"unit": p["audit_unit_id"], "rule": p["rule_id"],
-                           "gold": f"{g['label']}/{g['applicability']}",
-                           "got": f"{p.get('label')}/{p.get('applicability')}"})
-    return {"counts": counts, "detail": detail[:50], "active": state.get("active", "baseline")}
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        items.append({
+            "id": d.name,
+            "entries": len(manifest.get("entries", [])),
+            "active": d.name == state.get("active_version"),
+            "baseline": d.name == state.get("baseline_version"),
+        })
+    return {"versions": items, "active": state.get("active_version"),
+            "baseline": state.get("baseline_version")}
+
+
+def compare_runs(baseline_run: str, candidate_run: str) -> dict:
+    """真值只在独立子进程里出现（L-STRUCT-04）。"""
+    import subprocess
+    import tempfile
+
+    base = RUNS / baseline_run
+    cand = RUNS / candidate_run
+    if not base.exists() or not cand.exists():
+        return {"error": "run_not_found"}
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "diff.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "compare_runs.py"),
+             "--inputs", str(DEFAULT_DATA / "audit_inputs.jsonl"),
+             "--references", str(DEFAULT_GOLD),
+             "--baseline", str(base), "--candidate", str(cand), "--out", str(out)],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0 or not out.exists():
+            return {"error": "compare_failed", "detail": (proc.stderr or "")[:300]}
+        return json.loads(out.read_text(encoding="utf-8"))
+
+
+def latest_non_baseline() -> str | None:
+    state = load_state()
+    baseline = state.get("baseline_version")
+    items = [d.name for d in VERSIONS.iterdir() if (d / "artifact_manifest.json").exists()]
+    items = sorted(x for x in items if x != baseline)
+    return items[-1] if items else None
+
+
+def activate(version_id: str) -> dict:
+    return set_active(version_id)
+
+
+def rollback() -> dict:
+    state = load_state()
+    return set_active(state.get("baseline_version") or ensure_baseline())
 
 
 def evaluate_plugin(plugin_id: str) -> dict:
@@ -221,19 +351,6 @@ def evaluate_plugin(plugin_id: str) -> dict:
     return evaluate(PLUGINS[plugin_id]["module"], DEFAULT_DATA / "audit_inputs.jsonl",
                     run, DEFAULT_GOLD, out, root=ROOT)
 
-
-def activate(kind: str) -> dict:
-    state = load_state()
-    state["active"] = kind
-    save_state(state)
-    return {"active": kind}
-
-
-def rollback() -> dict:
-    state = load_state()
-    state["active"] = "baseline"
-    save_state(state)
-    return {"active": "baseline"}
 
 
 # ---------------------------------------------------------------- 可续跑任务
@@ -256,6 +373,7 @@ def _publish(job) -> None:
     target.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows_), encoding="utf-8")
     state = load_state()
     state["last_infer"] = target.name
+    state.setdefault("run_versions", {})[target.name] = job.state.get("version")
     if target.name not in state["runs"]:
         state["runs"].append(target.name)
     save_state(state)
@@ -267,9 +385,10 @@ def _run_job(job, stop, perceiver_kind: str) -> None:
 
     load_env(ROOT / ".env")
     data_root = Path(job.state.get("data_root") or DEFAULT_DATA)
+    artifacts = Path(job.state.get("artifacts") or active_version()[1])
     job.set_status("running")
     try:
-        infer(job.root / "input.jsonl", BUILD, job.out_path,
+        infer(job.root / "input.jsonl", artifacts, job.out_path,
               perceiver=_perceiver_for(perceiver_kind, data_root), data_root=data_root,
               job=job, stop=stop)
         job.set_status("stopped" if stop.is_set() else "done")
@@ -289,6 +408,9 @@ def start_job(perceiver: str, limit: int, data_root: str | None = None) -> dict:
     job_root = JOBS_DIR / (time.strftime("%Y%m%d-%H%M%S") + f"-infer-{perceiver}")
     job = Job(job_root, "infer", [t["audit_unit_id"] for t in tasks])
     job.state["data_root"] = str(root)
+    vid, adir = active_version()
+    job.state["artifacts"] = str(adir)
+    job.state["version"] = vid
     job.set_status("pending")
     (job_root / "input.jsonl").write_text(
         "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in tasks), encoding="utf-8")
@@ -366,7 +488,8 @@ class Handler(BaseHTTPRequestHandler):
                 state = load_state()
                 import_rules(DEFAULT_RULES)
                 manifest = {}
-                mp = BUILD / "artifact_manifest.json"
+                _, adir = active_version()
+                mp = adir / "artifact_manifest.json"
                 if mp.exists():
                     manifest = {f"{e['rule_id']}@{e['rule_version']}": e
                                 for e in json.loads(mp.read_text(encoding="utf-8"))["entries"]}
@@ -390,7 +513,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/unit":
                 return self._json(unit_detail(qs.get("id", [""])[0]))
             if path == "/api/versions":
-                return self._json(versions())
+                return self._json(list_versions())
+            if path == "/api/runs":
+                RUNS.mkdir(parents=True, exist_ok=True)
+                items = []
+                for f in sorted(RUNS.glob("*.jsonl"), reverse=True)[:20]:
+                    if f.name.endswith((".input.jsonl", ".trace.jsonl")):
+                        continue
+                    items.append({"run": f.name, "units": len(rows(f))})
+                return self._json({"runs": items})
+            if path == "/api/compare":
+                base = (qs.get("baseline") or [""])[0]
+                cand = (qs.get("candidate") or [""])[0]
+                if not base or not cand:
+                    return self._json({"error": "baseline_and_candidate_required"})
+                return self._json(compare_runs(base, cand))
             if path == "/api/job/status":
                 return self._json(job_status(qs.get("job_id", [None])[0]))
             if path == "/api/jobs":
@@ -437,9 +574,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/build":
                     return self._json(build_one(body.get("rule_id"), body.get("version")))
                 if path == "/api/build/all":
-                    from audit.build import compile_rules
-                    manifest = compile_rules.build(DEFAULT_RULES, DEFAULT_CONFIG, BUILD, force=True)
-                    return self._json({"ok": True, "built": len(manifest["entries"])})
+                    vid, _ = new_version("build")
+                    set_active(vid)
+                    return self._json({"ok": True, "built": "all", "version": vid})
                 if path == "/api/infer":
                     result = run_infer(body.get("perceiver", "null"), int(body.get("limit") or 0))
                     state = load_state()
@@ -448,7 +585,14 @@ class Handler(BaseHTTPRequestHandler):
                     save_state(state)
                     return self._json(result)
                 if path == "/api/activate":
-                    return self._json(activate(body.get("kind", "candidate")))
+                    vid = body.get("version")
+                    if not vid:
+                        state = load_state()
+                        vid = (state.get("baseline_version")
+                               if body.get("kind") == "baseline" else latest_non_baseline())
+                    if not vid:
+                        return self._json({"error": "no_version"}, 400)
+                    return self._json(activate(vid))
                 if path == "/api/rollback":
                     return self._json(rollback())
                 if path == "/api/plugins":
@@ -464,12 +608,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(report)
                 if path == "/api/iterate":
                     from audit.commands.iterate import iterate
-                    base = Path(body["base"])
-                    out = Path(body["out"])
-                    if out.exists():
-                        shutil.rmtree(out)
+                    _, adir = active_version()
+                    base = Path(body.get("base") or adir)
+                    out_id = time.strftime("%Y%m%d-%H%M%S") + "-candidate"
+                    out = VERSIONS / out_id
                     report = iterate(base, Path(body["feedback"]), Path(body["input"]), out)
-                    return self._json(report)
+                    return self._json({**report, "version": out_id})
                 if path == "/api/job/start":
                     return self._json(start_job(body.get("perceiver", "null"),
                                                 int(body.get("limit") or 0),

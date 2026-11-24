@@ -22,20 +22,38 @@ ARTIFACT = {
 
 class IterateDecisions(unittest.TestCase):
     def test_accept_when_proposal_matches_rule_text(self):
-        decision, _, patch = _judge({"teacher_proposal": "小包装阈值应为 100 mm。"}, ARTIFACT, {})
+        decision, _, patch, code = _judge({"teacher_proposal": "小包装阈值应为 100 mm。"}, ARTIFACT, {})
         self.assertEqual(decision, "accept")
+        self.assertEqual(code, "param_patch")
         self.assertEqual(patch, {"param": "small_package_threshold_mm", "value": 100})
 
     def test_reject_when_number_not_in_rule(self):
-        decision, reason, patch = _judge({"teacher_proposal": "建议把阈值改成 90 mm。"}, ARTIFACT, {})
+        decision, reason, patch, code = _judge({"teacher_proposal": "建议把阈值改成 90 mm。"}, ARTIFACT, {})
         self.assertEqual(decision, "reject")
+        self.assertEqual(code, "no_rule_basis")
         self.assertIn("90", reason)
         self.assertIsNone(patch)
 
-    def test_no_change_when_nothing_to_patch(self):
-        decision, _, patch = _judge({"teacher_proposal": "记得检查证明文件页码。"}, ARTIFACT, {})
-        self.assertEqual(decision, "no_change")
-        self.assertIsNone(patch)
+    def test_no_change_when_threshold_already_matches(self):
+        artifact = {"rule_text": "包装最长边不小于 100 毫米。",
+                    "policy": {"params": {"small_package_threshold_mm": 100}}}
+        decision, _, _, code = _judge({"teacher_proposal": "阈值应为 100 mm。"}, artifact, {})
+        self.assertEqual((decision, code), ("no_change", "already_satisfied"))
+
+    def test_no_change_when_capability_already_implemented(self):
+        artifact = {"rule_text": "证明文件页码齐全。",
+                    "policy": {"params": {}, "checks": [{"type": "pages"}]}}
+        decision, _, _, code = _judge({"teacher_proposal": "记得检查证明文件页码。"}, artifact, {})
+        self.assertEqual((decision, code), ("no_change", "already_implemented"))
+
+    def test_no_change_when_rule_has_no_such_check(self):
+        artifact = {"rule_text": "包装主视图完整性。", "policy": {"params": {}, "checks": []}}
+        decision, _, _, code = _judge({"teacher_proposal": "记得检查页码。"}, artifact, {})
+        self.assertEqual((decision, code), ("no_change", "advisory_only"))
+
+    def test_defer_when_proposal_not_locatable(self):
+        decision, _, _, code = _judge({"teacher_proposal": "建议加一点日志方便排查。"}, ARTIFACT, {})
+        self.assertEqual((decision, code), ("defer", "unverifiable_proposal"))
 
 
 class CitationIndex(unittest.TestCase):
