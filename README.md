@@ -48,6 +48,10 @@ python app.py evaluate --plugin plugins.evidence:evaluate \
 python eval/local.py --inputs <inputs> --references <gold> --predictions out/pred.jsonl
 ```
 
+干净压缩包可用 `python tools/package.py` 重新生成。包内保留源码、62 份构建产物
+和 `out/pred-public-64.jsonl`；官方资料包需另行下载，密钥、缓存、trace、临时任务
+和旧版报告不在压缩包内。公开集预测可配合官方资料包再次运行上面的本地评分命令。
+
 单页控制台：
 
 ```bash
@@ -67,7 +71,7 @@ python ui/server.py --port 8765   # http://127.0.0.1:8765
 | `eval/` | 本地评分（复用官方校验器） |
 | `ui/` | 单页控制台 |
 | `perturb/` | 六种扰动集与对照脚本 |
-| `tests/` | 85 项回归测试 |
+| `tests/` | 94 项回归测试 |
 | `vendor/protocol/` | 官方校验器（逐字节拷贝） |
 
 ## 模型与密钥
@@ -80,9 +84,9 @@ python ui/server.py --port 8765   # http://127.0.0.1:8765
 
 - 60 条规则全部实现，但只有 10 条有公开样例，其余依靠合成测试
 - 遮挡 / 边界 / 颜色 / 计数依赖模型判断，不确定时判 `ambiguous`
-- **R021 边界判定**：公开集 1 例中模型坚持“同一标签、边界清晰”，而真值是“边界未知”。
-  我们加了 labels / label_count / 包含性三重程序复核，但无法推翻模型的一口咬定；
-  未针对该样例做特判，避免过拟合，如实记为已知误判
+- R021 使用规则原文和边界证据核验；R050 支持模型返回结构化组件表。公开开发集
+  64 个审核单元在 2026-11-25 的重新调用中全部与参考标签一致。公开集不参与排名，
+  隐藏集使用不同对象、布局和字段组合，公开集结果不能代表正式成绩
 - `iterate` 目前只识别数值型参数补丁，其余建议记 `no_change` / `defer`
 - 插件为进程级隔离，未做容器与网络隔离
 - 单单元约 0.007 美元、8 秒；880 个正式单元约 6 美元

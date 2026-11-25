@@ -1,8 +1,8 @@
-"""打包提交物：源码 + 可执行产物 + 结果 + 报告 + 台账。
+"""打包可复现的源码、规则产物与公开集预测结果。
 
-    python tools/package.py [--out 提交包-能跑就行队.zip]
+    python tools/package.py [--out sheinai-r021-r050-clean.zip]
 
-刻意排除：.env、缓存、运行态目录、扰动图片（体积大且可重建）。
+排除密钥、缓存、trace、旧实验结果、旧版报告和官方资料包。
 """
 from __future__ import annotations
 
@@ -12,39 +12,31 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-INCLUDE_DIRS = ["audit", "plugins", "ui", "eval", "vendor", "tests", "tools"]
+INCLUDE_DIRS = ["audit", "plugins", "ui", "eval", "vendor", "tests", "tools", "perturb"]
 INCLUDE_FILES = [
-    "app.py", "README.md", "requirements.txt", "model.config.json", ".env.example", ".gitignore",
+    "app.py", "README.md", "CHANGES_R021_R050.md", "requirements.txt",
+    "model.config.json", ".env.example", ".gitignore",
 ]
-# 产物与结果（不含缓存与运行态）
 INCLUDE_GLOBS = [
     ("build", "**/*.json"),
-    ("out", "pred-final.jsonl"),
-    ("out", "pred-final.jsonl.trace.jsonl"),
-    ("out", "ann.jsonl"),
-    ("out", "ann.jsonl.trace.jsonl"),
-    ("out", "ann.jsonl.errors.json"),
-    ("eval", "reports/*.json"),
-    ("perturb", "report.json"),
-    ("提交报告", "*.pdf"),
-    ("提交报告", "*.docx"),
-    ("提交报告", "*.csv"),
+    ("out", "pred-public-64.jsonl"),
 ]
-EXCLUDE_PARTS = {"__pycache__", ".idea", ".git", "versions", "runs", "jobs", "cache", "data"}
+EXCLUDE_PARTS = {"__pycache__", ".idea", ".git", "versions", "runs", "jobs",
+                 "cache", "data", "reports"}
 
 
 def allowed(path: Path) -> bool:
     rel = path.relative_to(ROOT)
     if any(part in EXCLUDE_PARTS for part in rel.parts):
         return False
-    if rel.name in {".env", "state.json"}:
+    if rel.name in {".env", "state.json", "report.json"} or rel.name.endswith(".trace.jsonl"):
         return False
     return True
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=str(ROOT / "提交包-能跑就行队.zip"))
+    ap.add_argument("--out", default=str(ROOT / "sheinai-r021-r050-clean.zip"))
     args = ap.parse_args()
 
     files: list[Path] = []

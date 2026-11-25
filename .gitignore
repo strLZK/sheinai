@@ -15,9 +15,11 @@ perturb/data/
 perturb/out/
 tmp/
 ui/runs/
+ui/jobs/
 ui/versions/
 ui/state.json
 ui/report-*.json
 
 /repro/
 /O2_AI商品审核官_资料包/
+/提交包-能跑就行队.zip
