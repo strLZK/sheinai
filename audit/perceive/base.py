@@ -29,8 +29,8 @@ class ExtractedField:
 @dataclass
 class Perception:
     fields: list[ExtractedField] = field(default_factory=list)
-    # 视觉判断：True / False / None(判不了)
-    visual: dict[str, bool | None] = field(default_factory=dict)
+    # 视觉事实也包含标签区域列表和复核结果；None 表示无法判断。
+    visual: dict[str, Any] = field(default_factory=dict)
     # 明确“读不清”的项，用于与“缺失”区分
     unreadable: set[tuple[str, str]] = field(default_factory=set)
     # 区域完整可见、但确认该字段不存在（→ reject），与不可读严格区分
