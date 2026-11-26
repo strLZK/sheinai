@@ -815,6 +815,92 @@ def t_batch_range(ctx: Ctx, chk: dict):
     return PASS, "", "", []
 
 
+def _valid_bbox(value):
+    # 兼容模型把单个框写成 [[x1,y1,x2,y2]] 的情况
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], list):
+        value = value[0]
+    if (isinstance(value, list) and len(value) == 4
+            and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in value)
+            and value[0] < value[2] and value[1] < value[3]):
+        return tuple(float(v) for v in value)
+    return None
+
+
+def _center(b):
+    return ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+
+
+def t_geometry_evidence(ctx: Ctx, chk: dict):
+    """用坐标/计数替代模型布尔：谓词成立才 pass，信号缺失就 ambiguous。"""
+    pred = chk["predicate"]
+    visual = ctx.percept.visual
+
+    def bbox(key):
+        return _valid_bbox(visual.get(key))
+
+    def unavailable(what):
+        return ("unknown", "geometry_unavailable",
+                f"缺少可核对的位置/数量信号：{what}。", [])
+
+    if pred in ("left_of", "above"):
+        a, b = bbox(chk["a"]), bbox(chk["b"])
+        if not a or not b:
+            return unavailable(f"{chk['a']} / {chk['b']}")
+        ax, ay = _center(a)
+        bx, by = _center(b)
+        ok = ax < bx if pred == "left_of" else ay < by
+    elif pred == "upper_half":
+        a = bbox(chk["a"])
+        if not a:
+            return unavailable(chk["a"])
+        ok = _center(a)[1] < 0.5
+    elif pred == "min_ratio":
+        a, b = bbox(chk["a"]), bbox(chk["b"])
+        if not a or not b:
+            return unavailable(f"{chk['a']} / {chk['b']}")
+        axis = chk.get("axis", "height")
+        size_a = (a[2] - a[0]) if axis == "width" else (a[3] - a[1])
+        size_b = (b[2] - b[0]) if axis == "width" else (b[3] - b[1])
+        if size_b <= 0:
+            return unavailable(chk["b"])
+        ok = size_a / size_b >= chk.get("factor", 1.5)
+    elif pred == "count_equals":
+        count = visual.get(chk["a"])
+        boxes = visual.get(chk["b"])
+        if not isinstance(count, int) or not isinstance(boxes, list):
+            return unavailable(f"{chk['a']} / {chk['b']}")
+        expected = chk.get("equals")
+        ok = (count == len(boxes)) and (expected is None or count == expected)
+    elif pred in ("inside", "inside_all"):
+        if pred == "inside":
+            a, b = bbox(chk["a"]), bbox(chk["b"])
+            if not a or not b:
+                return unavailable(f"{chk['a']} / {chk['b']}")
+            ok = b[0] <= a[0] and a[2] <= b[2] and b[1] <= a[1] and a[3] <= b[3]
+        else:
+            boxes = visual.get(chk["a"])
+            outer = bbox(chk["b"])
+            if not isinstance(boxes, list) or not outer or not boxes:
+                return unavailable(f"{chk['a']} / {chk['b']}")
+            inner = [_valid_bbox(x) for x in boxes]
+            if any(x is None for x in inner):
+                return unavailable(chk["a"])
+            ok = all(outer[0] <= x[0] and x[2] <= outer[2]
+                     and outer[1] <= x[1] and x[3] <= outer[3] for x in inner)
+    elif pred == "role_is":
+        field = ctx.percept.get(chk["field"])
+        if field is None:
+            return "unknown", "field_unreadable", f"“{chk['field']}”不可读。", []
+        roles = {m["material_id"]: (m.get("role") or "") for m in ctx.task["materials"]}
+        ok = roles.get(field.material_id) == chk["role"]
+    else:
+        return "unknown", "unsupported_predicate", f"未知谓词 {pred}。", []
+
+    if not ok:
+        return "fail", chk.get("code", "geometry_violation"), chk.get("reason", f"{pred} 不成立。"), []
+    return PASS, "", "", []
+
+
 def t_visual_value(ctx: Ctx, chk: dict):
     key = chk["key"]
     v = ctx.percept.visual.get(key)
@@ -932,6 +1018,7 @@ DISPATCH = {
     "anchor_match": t_anchor_match,
     "batch_range": t_batch_range,
     "visual_value": t_visual_value,
+    "geometry_evidence": t_geometry_evidence,
     "numeric_pair": t_numeric_pair,
     "range_contains": t_range_contains,
     "version_prefix": t_version_prefix,

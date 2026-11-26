@@ -146,7 +146,7 @@ def build() -> None:
 
     h1(doc, "三、规则可执行化")
     h2(doc, "3.1 原子检查器 + 规则配置")
-    para(doc, "60 条规则如果各写一段代码，既无法复用也无法增量更新。我们把判定能力拆成 39 个"
+    para(doc, "60 条规则如果各写一段代码，既无法复用也无法增量更新。我们把判定能力拆成 40 个"
               "原子检查器，规则只声明“用哪些检查器、参数是什么、失败对应什么结论”。例如 R041 的"
               "全部实现就是一条配置：")
     p = doc.add_paragraph()
@@ -155,7 +155,7 @@ def build() -> None:
     run.font.name = "Consolas"
     run.font.size = Pt(9)
     run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x4A)
-    para(doc, "39 个原语按能力分为五组，规则按需组合：")
+    para(doc, "40 个原语按能力分为五组，规则按需组合：")
     table(doc,
           ["能力组", "代表原语", "覆盖的典型考点"],
           [["字段与文本", "field_present / field_regex / text_contains / text_order",

@@ -253,7 +253,8 @@ class NewPrimitives(unittest.TestCase):
         self.assertEqual(run("R023", task("R023", meta), p).reason_code, "cut_through_label")
 
     def test_r029_star_count(self):
-        p = Perception(visual={"star_count": 2, "front_complete": True})
+        p = Perception(visual={"star_count": 2, "front_complete": True,
+                                "star_bboxes": [[0.1, 0.1, 0.2, 0.2], [0.3, 0.1, 0.4, 0.2]]})
         self.assertEqual(run("R029", task("R029"), p).reason_code, "star_count")
 
     def test_r032_conflicting_copy(self):
@@ -361,6 +362,55 @@ class LabelRelationEvidence(unittest.TestCase):
                    "keys": ["型号", "材料编号"]}]
         self.assertEqual(self.outcome("confirmed_same", labels, "").reason_code,
                          "boundary_unverified")
+
+
+class GeometryEvidence(unittest.TestCase):
+    def test_r024_upper_half(self):
+        ok = Perception(visual={"mark_bbox": [0.2, 0.1, 0.4, 0.2]})
+        bad = Perception(visual={"mark_bbox": [0.2, 0.7, 0.4, 0.8]})
+        self.assertEqual(run("R024", task("R024"), ok).label, "pass")
+        self.assertEqual(run("R024", task("R024"), bad).reason_code, "mark_not_upper")
+
+    def test_r027_left_of(self):
+        ok = Perception(visual={"circle_bbox": [0.1, 0.2, 0.2, 0.3],
+                                "square_bbox": [0.4, 0.2, 0.5, 0.3]})
+        bad = Perception(visual={"circle_bbox": [0.4, 0.2, 0.5, 0.3],
+                                 "square_bbox": [0.1, 0.2, 0.2, 0.3]})
+        self.assertEqual(run("R027", task("R027"), ok).label, "pass")
+        self.assertEqual(run("R027", task("R027"), bad).reason_code, "order_wrong")
+
+    def test_r030_height_ratio(self):
+        ok = Perception(visual={"mark_bbox": [0.2, 0.2, 0.3, 0.35],
+                                "model_text_bbox": [0.4, 0.2, 0.6, 0.3]})
+        bad = Perception(visual={"mark_bbox": [0.2, 0.2, 0.3, 0.25],
+                                 "model_text_bbox": [0.4, 0.2, 0.6, 0.3]})
+        self.assertEqual(run("R030", task("R030"), ok).label, "pass")
+        self.assertEqual(run("R030", task("R030"), bad).reason_code, "mark_too_small")
+
+    def test_r029_count_must_match_boxes(self):
+        good = Perception(visual={"star_count": 3, "front_complete": True,
+                                  "star_bboxes": [[0.1, 0.1, 0.2, 0.2], [0.3, 0.1, 0.4, 0.2],
+                                                  [0.5, 0.1, 0.6, 0.2]]})
+        bad = Perception(visual={"star_count": 2, "front_complete": True,
+                                 "star_bboxes": [[0.1, 0.1, 0.2, 0.2], [0.3, 0.1, 0.4, 0.2]]})
+        self.assertEqual(run("R029", task("R029"), good).label, "pass")
+        self.assertEqual(run("R029", task("R029"), bad).reason_code, "star_count")
+
+    def test_r026_single_dot_inside_triangle(self):
+        ok = Perception(visual={"dot_count": 1, "dot_bboxes": [[0.45, 0.45, 0.55, 0.55]],
+                                "triangle_bbox": [0.3, 0.3, 0.7, 0.7]})
+        outside = Perception(visual={"dot_count": 1, "dot_bboxes": [[0.8, 0.8, 0.9, 0.9]],
+                                     "triangle_bbox": [0.3, 0.3, 0.7, 0.7]})
+        two = Perception(visual={"dot_count": 2,
+                                 "dot_bboxes": [[0.4, 0.4, 0.45, 0.45], [0.5, 0.5, 0.55, 0.55]],
+                                 "triangle_bbox": [0.3, 0.3, 0.7, 0.7]})
+        self.assertEqual(run("R026", task("R026"), ok).label, "pass")
+        self.assertEqual(run("R026", task("R026"), outside).reason_code, "triangle_bad")
+        self.assertEqual(run("R026", task("R026"), two).reason_code, "triangle_bad")
+
+    def test_missing_geometry_is_ambiguous(self):
+        for rid in ("R024", "R027", "R030", "R029", "R026"):
+            self.assertEqual(run(rid, task(rid), Perception()).label, "ambiguous", rid)
 
 
 if __name__ == "__main__":

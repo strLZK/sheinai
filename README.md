@@ -60,14 +60,14 @@ python ui/server.py --port 8765   # http://127.0.0.1:8765
 |---|---|
 | `audit/build/` | 规则编译、条款索引、manifest |
 | `audit/perceive/` | 感知层（VLM / 空感知）与缓存 |
-| `audit/engine/` | 判定树与 39 个原子检查器 |
+| `audit/engine/` | 判定树与 40 个原子检查器 |
 | `audit/commands/` | 五类命令实现 |
 | `audit/jobs.py` | 可续跑任务状态机 |
 | `plugins/` | 结论质量、证据依据 |
 | `eval/` | 本地评分（复用官方校验器） |
 | `ui/` | 单页控制台 |
 | `perturb/` | 六种扰动集与对照脚本 |
-| `tests/` | 94 项回归测试 |
+| `tests/` | 100 项回归测试 |
 | `vendor/protocol/` | 官方校验器（逐字节拷贝） |
 
 ## 模型与密钥
