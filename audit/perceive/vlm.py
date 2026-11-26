@@ -53,19 +53,57 @@ __EXTRA_VISUAL__
 bbox 为整图归一化坐标 0~1；不确定就省略该字段。
 """
 
-DEFAULT_FIELDS = ["型号", "材料编号", "覆盖型号", "有效起始日", "有效截止日"]
+RULE_ONLY_PROMPT = """你是商品材料的视觉事实抽取器。只检查本次指定规则，不引入其他规则的附加条件。
 
+指定规则原文：
+__RULE_TEXT__
+
+本次只读取字段：__FIELDS__
+__HINT__
+
+先记录图片中实际可见的字段和标签边界证据，再报告两字段的标签关系。
+看得见两字段不等于已确认同一标签；边界被遮挡、无法确认归属时如实报告 uncertain。
+能辨认一个边界同时承载两字段时，不因材料是模拟图、或没有额外贴附证明而报告 uncertain。
+材料角色由任务给定，不鉴别现实材料真伪。不要补全看不见的线条，也不要编造坐标。
+完整清晰的标签确实缺字段时，把该字段写入 missing_fields；每项必须是
+{"material_id":"对应材料ID","key":"缺失字段名"}，不能只写字段名字符串。没有缺失则填 []。
+读不清则设 readable=false，不得把读不清当成缺失。
+
+只输出 JSON，不要解释或代码围栏：
+{"fields":[{"material_id":"...","key":"__FIRST_FIELD__","value":"...","readable":true,
+            "bbox":[x1,y1,x2,y2]}],
+ "missing_fields":[],
+ "visual":{"label_boundary_evidence":"...","label_relation":"uncertain",
+           "labels":[],"label_count":null},
+ "void_material_ids":[]}
+
+visual 字段说明：
+__EXTRA_VISUAL__
+bbox 用整图归一化坐标 0~1；不确定就省略。
+"""
+
+DEFAULT_FIELDS = ["型号", "材料编号", "覆盖型号", "有效起始日", "有效截止日"]
 
 def build_prompt(policy: dict | None) -> str:
     spec = (policy or {}).get("extract") or {}
     fields = spec.get("fields") or DEFAULT_FIELDS
     visual = spec.get("visual") or []
     extra = "".join(f"- {v}\n" for v in visual)
-    return (PROMPT_TEMPLATE
+    template = RULE_ONLY_PROMPT if spec.get("prompt_scope") == "rule_only" else PROMPT_TEMPLATE
+    return (template
             .replace("__FIELDS__", "、".join(fields))
             .replace("__FIRST_FIELD__", fields[0])
             .replace("__HINT__", spec.get("hint", ""))
+            .replace("__RULE_TEXT__", spec.get("source_rule_text", ""))
             .replace("__EXTRA_VISUAL__", extra))
+
+
+def _field_value_text(value: object) -> str | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
 
 
 class ModelError(RuntimeError):
@@ -280,7 +318,7 @@ class VlmPerceiver:
                 material_id=mid,
                 page_index=int(mid_page.get(mid, 1)),
                 key=str(f["key"]),
-                value=(str(f.get("value")) if f.get("value") not in (None, "") else None),
+                value=_field_value_text(f.get("value")),
                 readable=bool(f.get("readable", True)),
                 bbox=tuple(bbox) if bbox else None,
             ))
@@ -304,13 +342,22 @@ class VlmPerceiver:
                     visual["tag_on_outer_package"] = True
                     break
 
-        absent = {(str(x.get("material_id", "")), str(x.get("key", "")))
-                  for x in (data.get("missing_fields") or []) if isinstance(x, dict) and x.get("key")}
+        absent = set()
+        material_ids = {m["material_id"] for m in task["materials"]}
+        for item in data.get("missing_fields") or []:
+            if isinstance(item, dict) and item.get("key"):
+                mid = str(item.get("material_id", ""))
+                if mid in material_ids:
+                    absent.add((mid, str(item["key"])))
+            elif isinstance(item, str) and item.strip() and len(material_ids) == 1:
+                # 旧/非规范模型输出仅有一个材料时才可无歧义地补出 material_id。
+                absent.add((next(iter(material_ids)), item.strip()))
         unreadable = {(f.material_id, f.key) for f in fields if not f.readable}
 
         self.call_log.append({"kind": "read", "cache_hit": trace["cache_hit"],
                               "attempts": trace["attempts"], "usage": trace["usage"],
                               "raw": trace["raw"]})
+
         return Perception(fields=fields, visual=visual, unreadable=unreadable,
                           absent=absent, meta=trace)
 

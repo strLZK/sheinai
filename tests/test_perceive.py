@@ -2,22 +2,28 @@
 from __future__ import annotations
 
 import sys
+import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from audit.build.policies import POLICIES  # noqa: E402
-from audit.perceive.vlm import DEFAULT_FIELDS, build_prompt  # noqa: E402
+from audit.build.compile_rules import compile_rule  # noqa: E402
+from audit.engine.decision import decide  # noqa: E402
+from audit.perceive.vlm import DEFAULT_FIELDS, VlmPerceiver, build_prompt  # noqa: E402
 
 
 class PromptBuild(unittest.TestCase):
     def test_no_placeholders_left(self):
         for key, policy in POLICIES.items():
             text = build_prompt(policy)
-            for token in ("__FIELDS__", "__FIRST_FIELD__", "__HINT__", "__EXTRA_VISUAL__"):
+            for token in ("__FIELDS__", "__FIRST_FIELD__", "__HINT__", "__EXTRA_VISUAL__",
+                          "__RULE_TEXT__"):
                 self.assertNotIn(token, text, f"{key} left {token}")
 
     def test_keeps_json_example_intact(self):
@@ -34,6 +40,97 @@ class PromptBuild(unittest.TestCase):
         text = build_prompt(POLICIES["R014@3.0"])
         self.assertIn("批次号", text)
         self.assertNotIn("覆盖型号", text)
+
+    def test_r021_uses_exact_rule_without_other_label_checks(self):
+        rule_text = "“型号”和“材料编号”须位于同一张具有可辨认边界的标签中。分散在两张标签上，即使同框也不满足要求。"
+        artifact = compile_rule({"rule_id": "R021", "version": "3.0", "rule_text": rule_text})
+        prompt = build_prompt(artifact["policy"])
+        self.assertIn(rule_text, prompt)
+        self.assertNotIn("tag_on_outer_package", prompt)
+        self.assertNotIn("label_connected", prompt)
+        self.assertNotIn("label_obstructed", prompt)
+        self.assertEqual(artifact["policy"]["extract"]["source_rule_text"], rule_text)
+
+
+class StructuredFieldValue(unittest.TestCase):
+    def test_r050_accepts_array_and_json_string_from_model(self):
+        rows = [{"component_id": "a", "model": "EDU-753"},
+                {"component_id": "b", "model": "EDU-268"}]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "material.bin").write_bytes(b"test material")
+            task = {
+                "audit_unit_id": "test-r050", "sample_id": "test-sample",
+                "rule_id": "R050", "rule_version": "3.0", "review_date": "2026-06-15",
+                "metadata": {"declared_components": rows},
+                "materials": [{"material_id": "m1", "role": "certificate_pages",
+                               "relative_path": "material.bin", "media_type": "application/octet-stream",
+                               "page_index": 1}],
+            }
+            perceiver = VlmPerceiver("https://example.invalid", "unused", "test-model", root)
+            for value in (rows, json.dumps(rows)):
+                with self.subTest(value_type=type(value).__name__):
+                    response = {"fields": [{"material_id": "m1", "key": "组件表",
+                                            "value": value, "readable": True}],
+                                "visual": {"component_table_complete": True}}
+                    with patch.object(perceiver, "_post", return_value={
+                        "choices": [{"message": {"content": json.dumps(response)}}]}):
+                        observed = perceiver.read(task, POLICIES["R050@3.0"])
+                    self.assertEqual(json.loads(observed.get("组件表").value), rows)
+                    self.assertEqual(decide(task, POLICIES["R050@3.0"], observed).label, "pass")
+
+
+class R021Perception(unittest.TestCase):
+    def test_r021_evidence_prompt_uses_one_model_call(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "material.bin").write_bytes(b"test material")
+            task = {"audit_unit_id": "u", "sample_id": "s", "rule_id": "R021",
+                    "rule_version": "3.0", "review_date": "2026-06-15", "metadata": {},
+                    "materials": [{"material_id": "m1", "role": "package_photos",
+                                   "relative_path": "material.bin", "media_type": "application/octet-stream",
+                                   "page_index": 1}]}
+            answer = {"fields": [{"material_id": "m1", "key": "型号", "value": "EDU-753",
+                                  "bbox": [0.2, 0.2, 0.4, 0.3]},
+                                 {"material_id": "m1", "key": "材料编号", "value": "QLAB-753826",
+                                  "bbox": [0.2, 0.35, 0.5, 0.45]}],
+                      "visual": {"label_boundary_evidence": "两行字位于可辨认的同一标签内",
+                                 "label_relation": "confirmed_same", "label_count": 1,
+                                 "labels": [{"material_id": "m1", "bbox": [0.1, 0.1, 0.6, 0.6],
+                                             "keys": ["型号", "材料编号"]}]}}
+            perceiver = VlmPerceiver("https://example.invalid", "unused", "test-model", root)
+            with patch.object(perceiver, "_post", return_value={
+                "choices": [{"message": {"content": json.dumps(answer)}}]}) as post:
+                observed = perceiver.read(task, POLICIES["R021@3.0"])
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(decide(task, POLICIES["R021@3.0"], observed).label, "pass")
+
+    def test_r021_missing_field_accepts_model_string_and_object(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "material.bin").write_bytes(b"test material")
+            task = {"audit_unit_id": "u", "sample_id": "s", "rule_id": "R021",
+                    "rule_version": "3.0", "review_date": "2026-06-15", "metadata": {},
+                    "materials": [{"material_id": "m1", "role": "package_photos",
+                                   "relative_path": "material.bin", "media_type": "application/octet-stream",
+                                   "page_index": 1}]}
+            perceiver = VlmPerceiver("https://example.invalid", "unused", "test-model", root)
+            for missing_field in ("材料编号", {"material_id": "m1", "key": "材料编号"}):
+                with self.subTest(missing_field=missing_field):
+                    answer = {"fields": [{"material_id": "m1", "key": "型号",
+                                          "value": "EDU-753", "readable": True}],
+                              "missing_fields": [missing_field],
+                              "visual": {"label_boundary_evidence": "完整标签仅有型号字段",
+                                         "label_relation": "uncertain", "label_count": 1,
+                                         "labels": [{"material_id": "m1",
+                                                     "bbox": [0.1, 0.1, 0.8, 0.4],
+                                                     "keys": ["型号"]}]}}
+                    with patch.object(perceiver, "_post", return_value={
+                        "choices": [{"message": {"content": json.dumps(answer)}}]}):
+                        observed = perceiver.read(task, POLICIES["R021@3.0"])
+                    self.assertIn(("m1", "材料编号"), observed.absent)
+                    self.assertEqual(decide(task, POLICIES["R021@3.0"], observed).label,
+                                     "reject")
 
 
 if __name__ == "__main__":

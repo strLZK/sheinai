@@ -5,8 +5,8 @@ __pycache__/
 .env
 .env.*
 !.env.example
-out/
-build/
+/out/
+/build/
 cand/
 eval/reports/
 *.trace.jsonl
@@ -18,3 +18,6 @@ ui/runs/
 ui/versions/
 ui/state.json
 ui/report-*.json
+
+/repro/
+/O2_AI商品审核官_资料包/

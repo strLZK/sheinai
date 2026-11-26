@@ -187,6 +187,78 @@ def t_same_material(ctx: Ctx, chk: dict):
     return PASS, "", "", ev
 
 
+def t_label_relation_evidence(ctx: Ctx, chk: dict):
+    """Check R021 label relation against visible regions and field positions."""
+    keys = chk["fields"]
+    found = {key: [f for f in ctx.percept.by_key(key) if f.readable and f.value]
+             for key in keys}
+    missing = [key for key in keys if not found[key]]
+    if missing:
+        if any(key in missing for _, key in ctx.percept.absent):
+            return "fail", "field_missing", f"标签完整可见，但缺少：{'、'.join(missing)}。", []
+        return "unknown", "field_unreadable", f"无法同时读出：{'、'.join(missing)}。", []
+
+    relation = ctx.percept.visual.get("label_relation")
+    description = ctx.percept.visual.get("label_boundary_evidence")
+    if relation not in ("confirmed_same", "confirmed_separate", "uncertain"):
+        return "unknown", "label_relation_unclear", "未取得可核对的标签关系。", []
+    if relation == "uncertain":
+        field = found[keys[0]][0]
+        return ("unknown", "boundary_unclear", "标签边界或字段归属无法确认。",
+                [{"material_id": field.material_id, "page_index": field.page_index,
+                  "fact": "两个字段可读，但无法确认它们属于同一张边界可辨认的标签。"}])
+    if not isinstance(description, str) or not description.strip():
+        return "unknown", "boundary_unverified", "模型未给出可见边界的依据。", []
+
+    labels = ctx.percept.visual.get("labels")
+    if not isinstance(labels, list) or not labels:
+        return "unknown", "label_relation_unclear", "没有可核对的标签区域。", []
+    count = ctx.percept.visual.get("label_count")
+    if type(count) is int and count >= 0 and count != len(labels):
+        return "unknown", "label_signal_conflict", "标签数量与区域列表不一致。", []
+
+    def valid_box(box):
+        return (isinstance(box, list) and len(box) == 4
+                and all(type(v) in (int, float) and 0 <= v <= 1 for v in box)
+                and box[0] < box[2] and box[1] < box[3])
+
+    regions = [r for r in labels if isinstance(r, dict) and valid_box(r.get("bbox"))
+               and isinstance(r.get("keys"), list) and r.get("material_id")]
+    if len(regions) != len(labels):
+        return "unknown", "label_relation_unclear", "标签区域或边界框无法核对。", []
+    same = [r for r in regions if all(key in r["keys"] for key in keys)]
+    split = [r for r in regions if keys[0] in r["keys"] and keys[1] not in r["keys"]]
+    split_with = [r for r in regions if keys[1] in r["keys"] and keys[0] not in r["keys"]]
+
+    def contains(region, field):
+        box = region["bbox"]
+        return (field.material_id == region["material_id"] and field.bbox is not None
+                and box[0] - 0.02 <= field.bbox[0] and field.bbox[2] <= box[2] + 0.02
+                and box[1] - 0.02 <= field.bbox[1] and field.bbox[3] <= box[3] + 0.02)
+
+    if relation == "confirmed_separate":
+        if same or not split or not split_with:
+            return "unknown", "label_signal_conflict", "边界结论与标签区域列表不一致。", []
+        if not (any(contains(r, f) for r in split for f in found[keys[0]])
+                and any(contains(r, f) for r in split_with for f in found[keys[1]])):
+            return "unknown", "label_bbox_mismatch", "独立标签区域与两个字段的位置不对应。", []
+        return "fail", "fields_split", "型号与材料编号分属两张边界可辨认的标签。", []
+
+    for region in same:
+        mid = region["material_id"]
+        matched = {}
+        for key in keys:
+            matched[key] = next((f for f in found[key] if contains(region, f)), None)
+        if all(matched.values()):
+            evidence = []
+            for key in keys:
+                field = matched[key]
+                evidence.append({"material_id": mid, "page_index": field.page_index,
+                                 "fact": f"{key}={field.value}", "bbox": list(field.bbox)})
+            return PASS, "", "", evidence
+    return "unknown", "label_bbox_mismatch", "可见边界证据未能与两个字段的位置对应。", []
+
+
 def t_weight_diff(ctx: Ctx, chk: dict):
     def grams(text: str | None) -> float | None:
         if not text:
@@ -828,6 +900,7 @@ DISPATCH = {
     "field_regex": t_field_regex,
     "model_match": t_model_match,
     "same_material": t_same_material,
+    "label_relation_evidence": t_label_relation_evidence,
     "weight_diff": t_weight_diff,
     "language": t_language,
     "withdrawal": t_withdrawal,

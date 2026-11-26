@@ -34,7 +34,14 @@ def task(rid, meta=None, roles=("package_photos",), review="2029-07-12", materia
 
 
 def run(rid, t, p):
-    return decide(t, policy_for(rid, "3.0"), p)
+    policy = policy_for(rid, "3.0")
+    if rid == "R021":
+        # Original checker remains supported for existing partner artifacts.
+        policy = {**policy, "checks": [{"type": "same_material",
+                                        "fields": ["型号", "材料编号"],
+                                        "same_label_key": "fields_on_same_label",
+                                        "boundary_key": "tag_boundary_clear"}]}
+    return decide(t, policy, p)
 
 
 class Occlusion(unittest.TestCase):
@@ -318,6 +325,42 @@ class NewPrimitives(unittest.TestCase):
                              Perception(fields=[F("m1", 1, "型号", "OLD-753")])).label, "pass")
         self.assertEqual(run("R058", task("R058", meta),
                              Perception(fields=[F("m1", 1, "型号", "NEW-753")])).label, "reject")
+
+
+class LabelRelationEvidence(unittest.TestCase):
+    def outcome(self, relation, labels, description="可见标签边线", fields=None):
+        fields = fields or [F("m1", 1, "型号", "EDU-9", bbox=(0.2, 0.2, 0.4, 0.3)),
+                            F("m1", 1, "材料编号", "QLAB-1", bbox=(0.2, 0.35, 0.5, 0.45))]
+        p = Perception(fields=fields, visual={"label_relation": relation,
+                                              "label_boundary_evidence": description,
+                                              "labels": labels, "label_count": len(labels)})
+        return decide(task("R021"), policy_for("R021", "3.0"), p)
+
+    def test_confirmed_same_passes_with_matching_region(self):
+        labels = [{"material_id": "m1", "bbox": [0.1, 0.1, 0.6, 0.6],
+                   "keys": ["型号", "材料编号"]}]
+        self.assertEqual(self.outcome("confirmed_same", labels).label, "pass")
+
+    def test_confirmed_separate_rejects(self):
+        labels = [{"material_id": "m1", "bbox": [0.1, 0.1, 0.6, 0.32], "keys": ["型号"]},
+                  {"material_id": "m1", "bbox": [0.1, 0.33, 0.6, 0.6], "keys": ["材料编号"]}]
+        self.assertEqual(self.outcome("confirmed_separate", labels).reason_code, "fields_split")
+
+    def test_uncertain_remains_ambiguous(self):
+        outcome = self.outcome("uncertain", [])
+        self.assertEqual(outcome.label, "ambiguous")
+        self.assertIn("边界", outcome.evidence[0]["fact"])
+
+    def test_relation_conflicting_with_regions_is_ambiguous(self):
+        labels = [{"material_id": "m1", "bbox": [0.1, 0.1, 0.6, 0.6],
+                   "keys": ["型号", "材料编号"]}]
+        self.assertEqual(self.outcome("confirmed_separate", labels).label, "ambiguous")
+
+    def test_no_boundary_description_cannot_pass(self):
+        labels = [{"material_id": "m1", "bbox": [0.1, 0.1, 0.6, 0.6],
+                   "keys": ["型号", "材料编号"]}]
+        self.assertEqual(self.outcome("confirmed_same", labels, "").reason_code,
+                         "boundary_unverified")
 
 
 if __name__ == "__main__":
