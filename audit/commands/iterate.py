@@ -17,7 +17,30 @@ from audit.protocol import ContractError
 from audit.version.artifacts import content_version, read_jsonl, write_json
 from artifact_hash import path_digest  # type: ignore
 
-THRESHOLD_WORDS = ("阈值", "小于", "大于", "改为", "应为", "改成")
+THRESHOLD_WORDS = ("阈值", "毫米", "mm", "最长边", "小包装")
+MM_VALUE = re.compile(r"(?<![\d.+-])(\d+)(?![\d.])\s*(?:毫米|mm)", re.IGNORECASE)
+PACKAGE_EDGE_THRESHOLD = re.compile(
+    r"(?:不小于|小于)\s*(\d+)\s*(?:毫米|mm)", re.IGNORECASE)
+
+
+def _proposal_mm(proposal: str) -> int | None:
+    """Extract a single intended millimetre value, never a rule/version number."""
+    explicit = re.findall(
+        r"(?:改为|改成|应为|调整为|设为|调到)\s*" + MM_VALUE.pattern,
+        proposal, flags=re.IGNORECASE)
+    if len(set(explicit)) == 1:
+        return int(explicit[0])
+    if explicit:
+        return None
+    values = MM_VALUE.findall(proposal)
+    return int(values[0]) if len(set(values)) == 1 and values else None
+
+
+def _rule_package_edge_mm(rule_text: str) -> int | None:
+    values = {int(value) for sentence in re.split(r"[。\n]", rule_text)
+              if "包装最长边" in sentence
+              for value in PACKAGE_EDGE_THRESHOLD.findall(sentence)}
+    return next(iter(values)) if len(values) == 1 else None
 
 # 建议里的措辞 → 它想指的那类检查项
 CHECK_HINTS = {
@@ -66,6 +89,15 @@ GROUPS = (
 
 def _cite(citations: dict, rule_id: str, version: str, proposal: str = "") -> list[dict]:
     """按提案关键词挑最相关的 1-2 条条款，避免引到不相干的那一项。"""
+    if any(word in proposal.lower() for word in THRESHOLD_WORDS):
+        threshold_clauses = [
+            (key, citations[key]) for i in range(1, 8)
+            if (key := f"{rule_id}@{version}#{i}") in citations
+            and _rule_package_edge_mm(citations[key]["text"]) is not None
+        ]
+        if threshold_clauses:
+            return [{"cite": key, "quote": item["text"], "sha256": item["sha256"]}
+                    for key, item in threshold_clauses[:2]]
     clauses = []
     for i in range(1, 8):
         key = f"{rule_id}@{version}#{i}"
@@ -85,25 +117,36 @@ def _judge(item: dict, artifact: dict, citations: dict) -> tuple[str, str, dict 
     proposal = str(item.get("teacher_proposal", ""))
     policy = artifact.get("policy") or {}
     types = {c.get("type") for c in policy.get("checks", [])}
+    params = policy.get("params") or {}
+    mm_keys = [k for k in params if k.endswith("_mm")]
+    if mm_keys and any(w in proposal.lower() for w in THRESHOLD_WORDS):
+        if mm_keys != ["small_package_threshold_mm"]:
+            return ("defer", "无法唯一定位毫米参数，保留原策略等待澄清。",
+                    None, "threshold_parameter_unclear")
+        key = mm_keys[0]
+        value = _proposal_mm(proposal)
+        required = _rule_package_edge_mm(rule_text)
+        if value is None or required is None:
+            return ("defer", "建议值或该版本规则中的包装尺寸阈值不明确，不能自动修改。",
+                    None, "threshold_evidence_unclear")
+        if value != required:
+            return ("reject",
+                    f"建议阈值 {value} mm 与该版本包装最长边条款的 {required} mm 不一致。",
+                    None, "no_rule_basis")
+        if value == params[key]:
+            return ("no_change",
+                    f"当前参数 {key}={value} mm 已与该版本包装最长边条款一致，无需修改。",
+                    None, "already_satisfied")
+        return ("accept", f"按该版本包装最长边条款把 {key} 调整为 {value} mm。",
+                {"param": key, "value": value}, "param_patch")
+
     nums = [int(n) for n in re.findall(r"\d+", proposal)]
     rule_nums = {int(n) for n in re.findall(r"\d+", rule_text)}
     stray = [n for n in nums if n not in rule_nums]
-
     if stray:
         return ("reject",
-                f"提案中的数值 {stray} 未出现在本条规则原文中；阈值与边界以原文为准，不得自行新增。",
+                f"提案中的数值 {stray} 未出现在本条规则原文中；不得自行新增。",
                 None, "no_rule_basis")
-
-    params = policy.get("params") or {}
-    mm_keys = [k for k in params if k.endswith("_mm")]
-    if mm_keys and any(w in proposal for w in THRESHOLD_WORDS) and nums:
-        key = mm_keys[0]
-        value = nums[0]
-        if value == params[key]:
-            return ("no_change",
-                    f"当前参数 {key}={value} 已与原文一致，无需修改。",
-                    None, "already_satisfied")
-        return ("accept", f"按原文把 {key} 调整为 {value}。", {"param": key, "value": value}, "param_patch")
 
     # 建议指向的能力是否已经在 checks 里
     for check_type, words in CHECK_HINTS.items():
@@ -113,8 +156,8 @@ def _judge(item: dict, artifact: dict, citations: dict) -> tuple[str, str, dict 
             return ("no_change",
                     f"建议指向的能力（{check_type}）已在本条策略中实现，无需修改。",
                     None, "already_implemented")
-        return ("no_change",
-                f"建议涉及（{check_type}），但本条规则未包含该检查项，属流程提醒而非配置变更。",
+        return ("defer",
+                f"建议涉及（{check_type}），但本条策略没有对应检查项；需要核对原文后才能决定是否建设。",
                 None, "advisory_only")
 
     return ("defer",
@@ -128,6 +171,8 @@ def iterate(base: Path, feedback_path: Path, repair_input: Path, out: Path) -> d
     base = Path(base)
     base_hash = path_digest(base)
     packet = json.loads(Path(feedback_path).read_text(encoding="utf-8"))
+    if packet.get("schema_version") != "1.3.1" or not isinstance(packet.get("items"), list):
+        raise ContractError("invalid feedback packet schema")
     if packet.get("base_artifact_sha256") != base_hash:
         raise ContractError("feedback baseline hash mismatch")
 
@@ -142,25 +187,34 @@ def iterate(base: Path, feedback_path: Path, repair_input: Path, out: Path) -> d
 
     for item in packet.get("items", []):
         unit = item.get("audit_unit_id")
+        decision_context = {"packet_id": item.get("packet_id"), "audit_unit_id": unit,
+                            "teacher_source": item.get("teacher_source"),
+                            "teacher_proposal": item.get("teacher_proposal")}
         located = _rule_for_unit(repair_input, unit)
         if not located:
-            decisions.append({"packet_id": item.get("packet_id"), "decision": "defer",
-                              "reason": "反馈单元不在本次修复输入中，无法定位规则。", "rule_citations": []})
+            decisions.append({**decision_context, "decision": "defer",
+                              "reason": "反馈单元不在本次修复输入中，无法定位规则。",
+                              "change_applied": False, "rule_citations": []})
             continue
         rule_id, version = located
         key = f"{rule_id}@{version}"
         entry = entries.get(key)
         if entry is None:
-            decisions.append({"packet_id": item.get("packet_id"), "decision": "defer",
-                              "reason": f"未找到 {key} 的产物。", "rule_citations": []})
+            decisions.append({**decision_context, "rule_id": rule_id,
+                              "rule_version": version, "decision": "defer",
+                              "reason": f"未找到 {key} 的产物。",
+                              "change_applied": False, "rule_citations": []})
             continue
         artifact_path = out / entry["path"]
         artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
         decision, reason, patch, reason_code = _judge(item, artifact, citations)
         cites = _cite(citations, rule_id, version, str(item.get("teacher_proposal", "")))
-        decisions.append({"packet_id": item.get("packet_id"), "decision": decision,
+        decisions.append({**decision_context, "rule_id": rule_id, "rule_version": version,
+                          "decision": "accept" if decision == "no_change" else decision,
                           "reason_code": reason_code,
-                          "reason": reason, "rule_citations": cites[:2]})
+                          "reason": reason, "rule_citations": cites[:2],
+                          "change_applied": decision == "accept" and patch is not None,
+                          "proposed_change": patch})
         if decision == "accept" and patch:
             changed.setdefault(key, {"entry": entry, "artifact": artifact, "patch": patch})
 
@@ -181,6 +235,7 @@ def iterate(base: Path, feedback_path: Path, repair_input: Path, out: Path) -> d
     write_json(out / "artifact_manifest.json", manifest)
     report = {
         "schema_version": "1.3.1",
+        "feedback_id": packet.get("feedback_id"),
         "action": "changed" if changed else "no_change",
         "base_artifact_sha256": base_hash,
         "decisions": decisions,
