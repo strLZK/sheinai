@@ -55,13 +55,15 @@ POLICIES = {
 
 def _p(rule_id: str, checks: list[dict], fields: list[str] | None = None,
        visual: list[str] | None = None, hint: str = "",
-       applicability: dict | None = None, prompt_scope: str | None = None) -> dict:
+       applicability: dict | None = None, prompt_scope: str | None = None,
+       retry_unreadable: bool = False) -> dict:
     return {
         "rule_id": rule_id,
         "version": "3.0",
         "applicability": applicability or {"all": []},   # 默认：任务已指定全范围适用
         "extract": {"fields": fields or [], "visual": visual or [], "hint": hint,
-                    **({"prompt_scope": prompt_scope} if prompt_scope else {})},
+                    **({"prompt_scope": prompt_scope} if prompt_scope else {}),
+                    **({"retry_unreadable": True} if retry_unreadable else {})},
         "checks": checks,
     }
 
@@ -128,6 +130,7 @@ GENERIC = {p["rule_id"] + "@3.0": p for p in [
     _p("R048", [{"type": "withdrawal", "issue_fields": ["签发日", "有效起始日"]}],
        fields=["签发日", "有效起始日", "有效截止日"]),
     _p("R050", [{"type": "declared_pairs", "field": "组件表"}], fields=["组件表"],
+       retry_unreadable=True,
        visual=["component_table_complete：组件表是否所有单元都清晰可读（有任何一格读不清就填 false）"],
        hint="把证明文件里的组件表读成 JSON 数组，元素形如 {\"component_id\":\"C1\",\"model\":\"A-1\"}，"
             "整体作为“组件表”这一个字段的值。"),
