@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import json
+from copy import deepcopy
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,6 +79,46 @@ class StructuredFieldValue(unittest.TestCase):
                         observed = perceiver.read(task, POLICIES["R050@3.0"])
                     self.assertEqual(json.loads(observed.get("组件表").value), rows)
                     self.assertEqual(decide(task, POLICIES["R050@3.0"], observed).label, "pass")
+
+
+class PerceptionCache(unittest.TestCase):
+    def test_reuses_identical_task_but_not_different_material_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "material.bin").write_bytes(b"same image bytes")
+            task = {
+                "rule_id": "R021", "rule_version": "3.0", "review_date": "2026-06-15",
+                "metadata": {},
+                "materials": [{"material_id": "m1", "role": "package_photos",
+                               "relative_path": "material.bin", "media_type": "application/octet-stream",
+                               "page_index": 1}],
+            }
+            perceiver = VlmPerceiver("https://example.invalid", "unused", "test-model",
+                                     root, cache_dir=root / "cache")
+
+            def respond(payload):
+                material_line = payload["messages"][0]["content"][2]["text"]
+                material_id = material_line.split(" ")[0].split("=", 1)[1]
+                answer = {"fields": [{"material_id": material_id, "key": "型号",
+                                      "value": "EDU-753", "readable": True}]}
+                return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+            with patch.object(perceiver, "_post", side_effect=respond) as post:
+                first = perceiver.read(task, POLICIES["R021@3.0"])
+                repeated = perceiver.read(task, POLICIES["R021@3.0"])
+                changed = deepcopy(task)
+                changed["materials"][0]["material_id"] = "m2"
+                second = perceiver.read(changed, POLICIES["R021@3.0"])
+                changed["materials"][0]["page_index"] = 2
+                third = perceiver.read(changed, POLICIES["R021@3.0"])
+
+            self.assertEqual(post.call_count, 3)
+            self.assertEqual([entry["cache_hit"] for entry in perceiver.call_log],
+                             [False, True, False, False])
+            self.assertEqual(first.fields[0].material_id, "m1")
+            self.assertEqual(repeated.fields[0].material_id, "m1")
+            self.assertEqual(second.fields[0].material_id, "m2")
+            self.assertEqual(third.fields[0].page_index, 2)
 
 
 class R021Perception(unittest.TestCase):

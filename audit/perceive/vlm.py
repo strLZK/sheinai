@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from audit.perceive.base import Perception, ExtractedField
+from audit.perceive.image_check import broad_band_over_field
 
 PROMPT_TEMPLATE = """你是商品合规材料的事实抽取器。你只负责“读”，不负责“判”。
 
@@ -106,6 +107,18 @@ def _field_value_text(value: object) -> str | None:
     return str(value)
 
 
+def _normalized_bbox(box: object) -> list[float] | None:
+    if not isinstance(box, list) or len(box) != 4:
+        return None
+    if (all(type(v) is int and 0 <= v <= 1000 for v in box)
+            and box[2] >= 100 and box[3] >= 100):
+        box = [v / 1000 for v in box]
+    if (all(type(v) in (int, float) and 0 <= v <= 1 for v in box)
+            and box[0] < box[2] and box[1] < box[3]):
+        return [float(v) for v in box]
+    return None
+
+
 class ModelError(RuntimeError):
     pass
 
@@ -158,6 +171,11 @@ class VlmPerceiver:
         h.update(task["rule_version"].encode())
         h.update(json.dumps(task.get("metadata"), ensure_ascii=False, sort_keys=True).encode())
         h.update(str(task.get("review_date", "")).encode())
+        # The model sees these identifiers and returns material_id in its response.
+        # Reusing a response for another material would attach facts to the old ID.
+        materials = [{key: m.get(key) for key in ("material_id", "role", "page_index", "media_type")}
+                     for m in task["materials"]]
+        h.update(json.dumps(materials, ensure_ascii=False, sort_keys=True).encode())
         for b in blobs:
             h.update(hashlib.sha256(b).digest())
         return self.cache_dir / f"{h.hexdigest()[:32]}.json"
@@ -192,6 +210,128 @@ class VlmPerceiver:
         self.call_log = []
 
     # ---- 主流程 ----
+
+    def annotation_target(self, task: dict, target: dict) -> dict:
+        """Read one target on its specified material and source page."""
+        material = next((m for m in task["materials"]
+                         if m["material_id"] == target["material_id"]
+                         and m["page_index"] == target["page_index"]), None)
+        if material is None:
+            raise ModelError("annotation_material_not_found")
+        path = (self.data_root / material["relative_path"]).resolve()
+        if not path.exists():
+            raise ModelError(f"material_missing: {material['relative_path']}")
+        raw, media_type = self._prepare(path.read_bytes(), material["media_type"])
+        prompt = ("你是原图标注员，只处理以下一个标注目标，不判断整题审核结论。\n"
+                  f"目标：{target['target']}\n"
+                  "只看当前图片及其图例。若目标指定矩阵行列，先按图中印出的行名、列名定位交叉格，"
+                  "不得按申报数组顺序推测位置；bbox 必须框该格而不是整张表。"
+                  "黑点/空白按图例分别报告“有记录”/“无记录”；斜纹或遮挡无法判断时"
+                  "status=unreadable、value=null，bbox 框该格。"
+                  "文字目标按原图逐字抄录，要求完整字段行就连字段名、标点与内部空格一起抄。"
+                  "目标明确不存在时 status=not_present；目标指向多处而无法唯一定位时 status=uncertain。"
+                  "不要猜测或补全。只返回 JSON："
+                  '{"status":"value|unreadable|invalid_value|not_present|uncertain",'
+                  '"value":"原文或有记录/无记录，其他状态填null",'
+                  '"bbox":[x1,y1,x2,y2]或null}。bbox 是整张原图的归一化 xyxy 坐标。')
+        cache = None
+        if self.cache_dir is not None:
+            identity = json.dumps({"model": self.model, "prompt": prompt,
+                                   "material_id": material["material_id"],
+                                   "page_index": material["page_index"],
+                                   "media_type": media_type}, ensure_ascii=False, sort_keys=True)
+            digest = hashlib.sha256(identity.encode() + hashlib.sha256(raw).digest()).hexdigest()[:32]
+            cache = self.cache_dir / "annotation_target" / f"{digest}.json"
+            if cache.exists():
+                cached = json.loads(cache.read_text(encoding="utf-8"))
+                self.call_log.append({"kind": "annotation_target", "cache_hit": True,
+                                      "attempts": 0, "usage": cached.get("usage"),
+                                      "raw": cached.get("raw", "")})
+                return cached["result"]
+
+        content = [{"type": "text", "text": prompt},
+                   {"type": "image_url", "image_url": {"url":
+                    f"data:{media_type};base64," + base64.b64encode(raw).decode()}}]
+        payload = {"model": self.model,
+                   "messages": [{"role": "user", "content": content}],
+                   "temperature": 0, "max_tokens": 256, "enable_thinking": False}
+        for attempt in range(self.retries + 1):
+            obj = self._post(payload)
+            raw_text = obj["choices"][0]["message"]["content"] or ""
+            self.call_log.append({"kind": "annotation_target", "cache_hit": False,
+                                  "attempts": 1, "usage": obj.get("usage"), "raw": raw_text})
+            try:
+                data = self._parse(raw_text)
+                status = data.get("status")
+                bbox = _normalized_bbox(data.get("bbox"))
+                if status not in ("value", "unreadable", "invalid_value",
+                                  "not_present", "uncertain"):
+                    raise ModelError("invalid_annotation_target_status")
+                if status in ("value", "invalid_value") and not isinstance(data.get("value"), str):
+                    raise ModelError("invalid_annotation_target_value")
+                if status in ("value", "invalid_value", "unreadable") and bbox is None:
+                    raise ModelError("invalid_annotation_target_bbox")
+                result = {"status": status,
+                          "value": None if status == "unreadable" else data.get("value"),
+                          "bbox": bbox}
+                break
+            except (ValueError, ModelError) as exc:
+                if attempt >= self.retries:
+                    raise ModelError(f"invalid_annotation_target_output: {exc}") from exc
+        if cache is not None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"result": result, "raw": raw_text,
+                                         "usage": obj.get("usage")}, ensure_ascii=False),
+                             encoding="utf-8")
+        return result
+
+    def field_name_bbox(self, task: dict, key: str, material_id: str, page_index: int):
+        """Locate the field name separately so annotation can cover the whole row."""
+        material = next((m for m in task["materials"]
+                         if m["material_id"] == material_id
+                         and m["page_index"] == page_index), None)
+        if material is None:
+            return None
+        path = (self.data_root / material["relative_path"]).resolve()
+        if not path.exists():
+            return None
+        raw, media_type = self._prepare(path.read_bytes(), material["media_type"])
+        prompt = (f'只定位图中字段名“{key}”（包括紧随的冒号），不要框字段值。'
+                  '按整张图的宽高归一化，返回 JSON {"bbox":[x1,y1,x2,y2]}。'
+                  '如果字段名不存在或无法定位，返回 {"bbox":null}。不要猜坐标或输出其他内容。')
+        cache = None
+        if self.cache_dir is not None:
+            identity = json.dumps({"model": self.model, "prompt": prompt,
+                                   "material_id": material_id, "page_index": page_index,
+                                   "media_type": media_type}, ensure_ascii=False, sort_keys=True)
+            digest = hashlib.sha256(identity.encode() + hashlib.sha256(raw).digest()).hexdigest()[:32]
+            cache = self.cache_dir / "field_name" / f"{digest}.json"
+            if cache.exists():
+                cached = json.loads(cache.read_text(encoding="utf-8"))
+                self.call_log.append({"kind": "field_name", "cache_hit": True, "attempts": 0,
+                                      "usage": cached.get("usage"), "raw": cached.get("raw", "")})
+                return cached["bbox"]
+
+        content = [{"type": "text", "text": prompt},
+                   {"type": "image_url", "image_url": {"url":
+                    f"data:{media_type};base64," + base64.b64encode(raw).decode()}}]
+        obj = self._post({"model": self.model,
+                          "messages": [{"role": "user", "content": content}],
+                          "temperature": 0, "max_tokens": 64, "enable_thinking": False})
+        raw_text = obj["choices"][0]["message"]["content"] or ""
+        try:
+            bbox = self._parse(raw_text).get("bbox")
+        except Exception:  # noqa: BLE001
+            bbox = None
+        bbox = _normalized_bbox(bbox)
+        self.call_log.append({"kind": "field_name", "cache_hit": False, "attempts": 1,
+                              "usage": obj.get("usage"), "raw": raw_text})
+        if cache is not None and bbox is not None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"bbox": bbox, "raw": raw_text,
+                                         "usage": obj.get("usage")}, ensure_ascii=False),
+                             encoding="utf-8")
+        return bbox
 
     def bbox_only(self, task: dict, key: str, material_id: str):
         """标注兜底：只问“这一行在哪”，不重新抽取字段。调用计入 call_log 并缓存。"""
@@ -230,12 +370,7 @@ class VlmPerceiver:
             bbox = self._parse(text).get("bbox")
         except Exception:  # noqa: BLE001
             bbox = None
-        if not (isinstance(bbox, list) and len(bbox) == 4
-                and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in bbox)
-                and bbox[0] < bbox[2] and bbox[1] < bbox[3]):
-            bbox = None
-        else:
-            bbox = [float(v) for v in bbox]
+        bbox = _normalized_bbox(bbox)
 
         self.call_log.append({"kind": "bbox", "cache_hit": False, "attempts": 1,
                               "usage": usage, "raw": text})
@@ -309,10 +444,7 @@ class VlmPerceiver:
         for f in data.get("fields", []):
             if not isinstance(f, dict) or not f.get("key"):
                 continue
-            bbox = f.get("bbox")
-            if not (isinstance(bbox, list) and len(bbox) == 4
-                    and all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in bbox)):
-                bbox = None
+            bbox = _normalized_bbox(f.get("bbox"))
             mid = str(f.get("material_id", ""))
             fields.append(ExtractedField(
                 material_id=mid,
@@ -328,6 +460,28 @@ class VlmPerceiver:
             visual[str(k)] = v if isinstance(v, (bool, int, str, list)) else None
         for mid in data.get("void_material_ids") or []:
             visual[f"void:{mid}"] = True
+
+        # R021 requires a visibly identifiable label boundary. A broad opaque
+        # band crossing a field is contrary evidence to a model-supplied
+        # "confirmed_same" region, even when that region contains both boxes.
+        if task["rule_id"] == "R021" and visual.get("label_relation") == "confirmed_same":
+            for field in fields:
+                if field.key not in ("型号", "材料编号") or field.bbox is None:
+                    continue
+                material = next((m for m in task["materials"]
+                                 if m["material_id"] == field.material_id
+                                 and m["page_index"] == field.page_index), None)
+                if material is None:
+                    continue
+                path = (self.data_root / material["relative_path"]).resolve()
+                if broad_band_over_field(path, field.bbox):
+                    visual["label_relation"] = "uncertain"
+                    visual["boundary_obstruction_detected"] = True
+                    trace["image_check"] = {"kind": "broad_band_over_field",
+                                            "material_id": field.material_id,
+                                            "page_index": field.page_index,
+                                            "field": field.key, "result": "obstruction"}
+                    break
 
         # 材料上下文比模型猜测更可靠：标签若读自“包装面实拍”，即视为直接位于外包装上
         ctx = (task["metadata"].get("material_context") or {})
