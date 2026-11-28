@@ -30,7 +30,7 @@ INCLUDE_GLOBS = [
     ("提交报告", "*.docx"),
     ("提交报告", "*.csv"),
 ]
-EXCLUDE_PARTS = {"__pycache__", ".idea", ".git", "versions", "runs", "jobs", "cache", "data"}
+EXCLUDE_PARTS = {"__pycache__", ".idea", ".git", "versions", "runs", "jobs", "cache", "data", "history"}
 
 
 def allowed(path: Path) -> bool:
