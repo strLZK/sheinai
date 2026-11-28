@@ -462,16 +462,17 @@ def t_declared_pairs(ctx: Ctx, chk: dict):
     want = {str(x["component_id"]): str(x["model"]) for x in declared}
     swapped = sorted(k for k in set(pairs) & set(want) if model_key(pairs[k]) != model_key(want[k]))
     if swapped:
+        ev = _ev(chk.get("field", "组件表"), f"组件表={raw}", ctx.percept)
         return ("fail", "component_mismatch",
-                f"组件—型号错配：{swapped}（集合相同但对应关系不成立）。", [])
+                f"组件—型号错配：{swapped}（集合相同但对应关系不成立）。", ev)
     if complete is False:
         return "unknown", "table_incomplete", "组件表存在不可读单元，无法逐项核对。", []
     if pairs != want:
         missing = sorted(set(want) - set(pairs))
         extra = sorted(set(pairs) - set(want))
-        swapped = sorted(k for k in set(pairs) & set(want) if model_key(pairs[k]) != model_key(want[k]))
+        ev = _ev(chk.get("field", "组件表"), f"组件表={raw}", ctx.percept)
         return ("fail", "component_mismatch",
-                f"组件—型号配对不一致：缺 {missing}，多 {extra}，错配 {swapped}。", [])
+                f"组件—型号配对不一致：缺 {missing}，多 {extra}。", ev)
     return PASS, "", "", []
 
 

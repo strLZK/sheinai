@@ -473,6 +473,10 @@ class VlmPerceiver:
                     trace.setdefault("retry_unreadable", sorted(bad))
                     trace[f"retry_usage_{extra + 1}"] = obj2.get("usage")
                     trace[f"retry_raw_{extra + 1}"] = raw2
+                    # 让 trace 的 raw 与最终采用的数据一致（首次 raw 另存）
+                    if any(f.get("key") in bad for f in merged):
+                        trace.setdefault("raw_initial", trace["raw"])
+                        trace["raw"] = raw2
                 except Exception:  # noqa: BLE001 —— 重试失败沿用已有结果
                     break
                 bad = _bad_keys(data)
