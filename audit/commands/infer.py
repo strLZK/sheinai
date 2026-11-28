@@ -15,7 +15,7 @@ from audit.engine.decision import decide as decide_outcome
 from audit.jobs import append_jsonl
 from audit.perceive.base import NullPerceiver
 from audit.protocol import PROTOCOL_VERSION, ContractError, input_errors, prediction_errors
-from audit.version.artifacts import read_jsonl, write_jsonl
+from audit.version.artifacts import path_digest, read_jsonl, write_jsonl
 
 
 def load_manifest(build_dir: Path) -> dict:
@@ -31,6 +31,12 @@ def load_manifest(build_dir: Path) -> dict:
         target = build_dir / entry["path"]
         if not target.exists():
             raise ContractError(f"manifest path missing: {entry['path']}")
+        try:
+            actual_sha256 = path_digest(target)
+        except ValueError as exc:
+            raise ContractError(f"manifest artifact invalid: {entry['path']}: {exc}") from exc
+        if actual_sha256 != entry.get("sha256"):
+            raise ContractError(f"manifest sha256 mismatch: {entry['path']}")
         index[key] = {**entry, "artifact": json.loads(target.read_text(encoding="utf-8"))}
     return index
 
