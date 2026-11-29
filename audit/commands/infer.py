@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -101,8 +102,18 @@ def predict(task: dict, entry: dict, perceiver) -> tuple[dict, dict]:
     }, dict(percept.meta or {}))
 
 
+def _rewrite_jsonl(path: Path, rows: list[dict]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+    os.replace(tmp, path)
+
+
 def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
-          data_root: Path | None = None, job=None, stop=None) -> dict:
+          data_root: Path | None = None, job=None, stop=None,
+          resume: bool = False, max_error_retries: int = 2) -> dict:
     index = load_manifest(build_dir)
     citations = load_citations(build_dir)
     data_root = Path(data_root) if data_root else Path(input_path).parent
@@ -112,29 +123,61 @@ def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
     out_path.parent.mkdir(parents=True, exist_ok=True)
     trace_path = Path(str(out_path) + ".trace.jsonl")
 
-    # 续跑：已完成的单元不重做
+    # 续跑：已完成单元跳过；error 单元最多再重试 max_error_retries 次，耗尽后视作已完成
+    resuming = resume or (job is not None)
+    max_attempts = 1 + max(0, int(max_error_retries))
     done: set[str] = set()
-    if job is not None:
-        done |= job.done_ids()
+    error_counts: dict[str, int] = {}
+    if resuming:
+        if trace_path.exists():
+            for tr in read_jsonl(trace_path):
+                if tr.get("execution_status") == "error" and tr.get("audit_unit_id"):
+                    uid_tr = tr["audit_unit_id"]
+                    error_counts[uid_tr] = error_counts.get(uid_tr, 0) + 1
+        kept_rows: list[dict] = []
+        removed_retryable = False
         if out_path.exists():
-            done |= {r["audit_unit_id"] for r in read_jsonl(out_path)}
+            for r in read_jsonl(out_path):
+                uid_r = r.get("audit_unit_id")
+                if r.get("execution_status") == "completed":
+                    if uid_r:
+                        done.add(uid_r)
+                    kept_rows.append(r)
+                elif r.get("execution_status") == "error" and uid_r:
+                    attempts = max(error_counts.get(uid_r, 0), 1)
+                    error_counts[uid_r] = attempts
+                    if attempts >= max_attempts:
+                        done.add(uid_r)
+                        kept_rows.append(r)
+                    else:
+                        removed_retryable = True
+                else:
+                    kept_rows.append(r)
+            if removed_retryable:
+                _rewrite_jsonl(out_path, kept_rows)
+        if job is not None:
+            done |= job.done_ids()
     else:
         out_path.write_text("", encoding="utf-8")
         trace_path.write_text("", encoding="utf-8")
 
     processed = 0
-    for task in tasks:
-        if task["audit_unit_id"] in done:
+    for idx, task in enumerate(tasks):
+        is_dict = isinstance(task, dict)
+        uid = task.get("audit_unit_id") if is_dict else None
+        if uid is not None and uid in done:
             continue
         if stop is not None and stop.is_set():
             break
         started = time.monotonic()
-        key = f"{task['rule_id']}@{task['rule_version']}"
+        rule_id = task.get("rule_id") if is_dict and isinstance(task.get("rule_id"), str) and task.get("rule_id") else "unknown"
+        rule_version = task.get("rule_version") if is_dict and isinstance(task.get("rule_version"), str) and task.get("rule_version") else "unknown"
+        key = f"{rule_id}@{rule_version}"
         entry = index.get(key)
         row = {
-            "audit_unit_id": task["audit_unit_id"],
-            "rule_id": task["rule_id"],
-            "rule_version": task["rule_version"],
+            "audit_unit_id": uid if isinstance(uid, str) and uid.strip() else f"invalid_unit_{idx}",
+            "rule_id": rule_id,
+            "rule_version": rule_version,
             "artifact_version": entry["artifact_version"] if entry else "unbuilt",
             "trace_id": uuid.uuid4().hex,
             "cost_units": None,
@@ -142,8 +185,17 @@ def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
         trace: dict = {}
         errors = input_errors(task)
         if errors:
-            raise ContractError(f"invalid organizer input {task.get('audit_unit_id')}: {errors}")
-        if entry is None:
+            # 坏记录单条隔离：写 error 行并继续后续单元，不中断整批
+            row.update(
+                execution_status="error",
+                label=None,
+                applicability=None,
+                reason_code="invalid_input",
+                reason=f"invalid organizer input: {', '.join(errors)}"[:200],
+                error_code="invalid_input",
+                evidence=[],
+            )
+        elif entry is None:
             row.update(
                 execution_status="error",
                 label=None,
@@ -175,9 +227,19 @@ def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
                 )
         row["latency_ms"] = round((time.monotonic() - started) * 1000, 3)
 
-        problems = prediction_errors(row, task, row["artifact_version"])
-        if problems:
-            raise ContractError(f"self-produced invalid prediction {row['audit_unit_id']}: {problems}")
+        if not errors:
+            problems = prediction_errors(row, task, row["artifact_version"])
+            if problems:
+                # 预测自检未通过时降级为单条合法 error，避免整批中断
+                row.update(
+                    execution_status="error",
+                    label=None,
+                    applicability=None,
+                    reason_code="invalid_prediction",
+                    reason=f"self-produced invalid prediction: {', '.join(problems)}"[:200],
+                    error_code="invalid_prediction",
+                    evidence=[],
+                )
 
         append_jsonl(out_path, row)
         append_jsonl(trace_path, {
@@ -194,11 +256,19 @@ def infer(input_path: Path, build_dir: Path, out_path: Path, perceiver=None,
             "raw": (trace.get("raw") or "")[:4000],
             "latency_ms": row["latency_ms"],
         })
-        if job is not None:
+        if row["execution_status"] == "error":
+            uid_err = row["audit_unit_id"]
+            error_counts[uid_err] = error_counts.get(uid_err, 0) + 1
+            if job is not None:
+                if error_counts[uid_err] >= max_attempts:
+                    job.mark(uid_err, "done", note=f"error_exhausted:{row.get('error_code', '')}")
+                else:
+                    job.mark(uid_err, "error", note=row.get("error_code", ""))
+        elif job is not None:
             job.mark(row["audit_unit_id"], "done")
         processed += 1
 
     total = len(tasks)
-    written = total if job is not None else processed
+    written = len(done) + processed if resuming else processed
     return {"units": total, "processed": processed, "written": written,
             "done_before": len(done), "protocol": PROTOCOL_VERSION}

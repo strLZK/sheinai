@@ -126,7 +126,7 @@ class ModelError(RuntimeError):
 class VlmPerceiver:
     def __init__(self, base_url: str, api_key: str, model: str, data_root: Path,
                  cache_dir: Path | None = None, timeout: int = 180, retries: int = 1,
-                 max_edge: int = 1600):
+                 max_edge: int = 1600, http_retries: int = 3, backoff: float = 1.0):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
@@ -135,6 +135,8 @@ class VlmPerceiver:
         self.timeout = timeout
         self.retries = retries
         self.max_edge = max_edge
+        self.http_retries = max(0, int(http_retries))
+        self.backoff = max(0.0, float(backoff))
         self.call_log: list[dict] = []
 
     # ---- 基础设施 ----
@@ -180,20 +182,45 @@ class VlmPerceiver:
             h.update(hashlib.sha256(b).digest())
         return self.cache_dir / f"{h.hexdigest()[:32]}.json"
 
+    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
+        if retry_after:
+            try:
+                val = float(retry_after)
+                if val >= 0:
+                    return min(val, 30.0)
+            except ValueError:
+                pass
+        return self.backoff * (2 ** attempt)
+
     def _post(self, payload: dict) -> dict:
-        req = urllib.request.Request(
-            self.base_url + "/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + self.api_key},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.load(resp)
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")[:400]
-            raise ModelError(f"http_{exc.code}: {body}") from exc
-        except Exception as exc:  # noqa: BLE001
-            raise ModelError(f"{type(exc).__name__}: {exc}") from exc
+        data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.api_key}
+        url = self.base_url + "/chat/completions"
+        for attempt in range(self.http_retries + 1):
+            req = urllib.request.Request(url, data=data, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.load(resp)
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")[:400]
+                retryable = exc.code in (408, 429) or 500 <= exc.code < 600
+                if retryable and attempt < self.http_retries:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    delay = self._retry_delay(attempt, retry_after)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise ModelError(f"http_{exc.code}: {body}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt < self.http_retries:
+                    delay = self._retry_delay(attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise ModelError(f"{type(exc).__name__}: {exc}") from exc
+            except Exception as exc:  # noqa: BLE001
+                raise ModelError(f"{type(exc).__name__}: {exc}") from exc
+        raise ModelError("http_retries_exhausted")
 
     @staticmethod
     def _parse(raw: str) -> dict:

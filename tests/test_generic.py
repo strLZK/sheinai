@@ -413,5 +413,110 @@ class GeometryEvidence(unittest.TestCase):
             self.assertEqual(run(rid, task(rid), Perception()).label, "ambiguous", rid)
 
 
+class MultiMaterialAndEvidence(unittest.TestCase):
+    def test_r013_order_independent_and_lists_contrast_evidence(self):
+        t = task("R013", materials=[("pkgA", "package_photos", 1),
+                                    ("pkgB", "package_photos", 1)])
+        fa = F("pkgA", 1, "材料编号", "QLAB-753826")
+        fb = F("pkgB", 1, "材料编号", "QLAB-75382")
+        out_ab = run("R013", t, Perception(fields=[fa, fb]))
+        out_ba = run("R013", t, Perception(fields=[fb, fa]))
+
+        for out in (out_ab, out_ba):
+            self.assertEqual(out.label, "reject")
+            self.assertEqual(out.reason_code, "number_format_invalid")
+            self.assertEqual([e["material_id"] for e in out.evidence], ["pkgB", "pkgA"])
+            self.assertIn("QLAB-75382", out.evidence[0]["fact"])
+            self.assertIn("QLAB-753826", out.evidence[1]["fact"])
+            self.assertIn("对照", out.evidence[1]["fact"])
+        self.assertEqual(out_ab.evidence, out_ba.evidence)
+
+    def test_r014_order_independent_across_materials(self):
+        t = task("R014", materials=[("m1", "package_photos", 1),
+                                    ("m2", "package_photos", 1)])
+        good = F("m1", 1, "批次号", "20240229-001")
+        bad = F("m2", 1, "批次号", "20230229-001")
+        out1 = run("R014", t, Perception(fields=[good, bad]))
+        out2 = run("R014", t, Perception(fields=[bad, good]))
+        self.assertEqual(out1.label, "reject")
+        self.assertEqual(out2.label, "reject")
+        self.assertEqual([e["material_id"] for e in out1.evidence], ["m2", "m1"])
+        self.assertEqual(out1.evidence, out2.evidence)
+
+    def test_r041_lists_both_sides_evidence_not_fallback(self):
+        t = task("R041", materials=[("front", "package_photos", 1),
+                                    ("back", "package_photos", 1)])
+        p = Perception(fields=[
+            F("front", 1, "正面重量", "500 g"),
+            F("back", 1, "背面重量", "510 g"),
+        ])
+        out = run("R041", t, p)
+        self.assertEqual(out.label, "reject")
+        self.assertEqual(out.reason_code, "weight_mismatch")
+        self.assertEqual([e["material_id"] for e in out.evidence], ["front", "back"])
+        self.assertIn("500 g", out.evidence[0]["fact"])
+        self.assertIn("510 g", out.evidence[1]["fact"])
+
+    def test_r038_and_r039_emit_real_evidence(self):
+        t38 = task("R038", materials=[("m1", "package_photos", 1),
+                                      ("m2", "package_photos", 1)])
+        out38 = run("R038", t38, Perception(fields=[
+            F("m1", 1, "净重", "1.2 kg"),
+            F("m2", 1, "总重", "900 g"),
+        ]))
+        self.assertEqual(out38.label, "reject")
+        self.assertEqual([e["material_id"] for e in out38.evidence], ["m1", "m2"])
+
+        t39 = task("R039", {"declared_height_cm": 35},
+                   materials=[("m1", "package_photos", 1), ("m2", "package_photos", 1)])
+        out39 = run("R039", t39, Perception(fields=[
+            F("m1", 1, "高度区间", "10~40 cm"),
+            F("m2", 1, "高度区间", "10~30 cm"),
+        ]))
+        self.assertEqual(out39.label, "reject")
+        self.assertEqual([e["material_id"] for e in out39.evidence], ["m2", "m1"])
+        self.assertIn("对照", out39.evidence[1]["fact"])
+
+    def test_r035_and_r050_order_independent(self):
+        t35 = task("R035", {"language_mode": "英文"},
+                   materials=[("m1", "package_photos", 1), ("m2", "package_photos", 1)])
+        ok = F("m1", 1, "英文语句", "Keep dry")
+        bad = F("m2", 1, "英文语句", "Keep Dry")
+        self.assertEqual(run("R035", t35, Perception(fields=[ok, bad])).label, "reject")
+        out35 = run("R035", t35, Perception(fields=[ok, bad]))
+        self.assertEqual([e["material_id"] for e in out35.evidence], ["m2", "m1"])
+
+        meta50 = {"declared_components": [{"component_id": "C1", "model": "A-1"},
+                                          {"component_id": "C2", "model": "A-2"}]}
+        t50 = task("R050", meta50,
+                   materials=[("c1", "certificate_pages", 1), ("c2", "certificate_pages", 1)])
+        good_tbl = F("c1", 1, "组件表", json.dumps([{"component_id": "C1", "model": "A-1"},
+                                                   {"component_id": "C2", "model": "A-2"}]))
+        bad_tbl = F("c2", 1, "组件表", json.dumps([{"component_id": "C1", "model": "A-2"},
+                                                  {"component_id": "C2", "model": "A-1"}]))
+        out50_a = run("R050", t50, Perception(fields=[good_tbl, bad_tbl],
+                                              visual={"component_table_complete": True}))
+        out50_b = run("R050", t50, Perception(fields=[bad_tbl, good_tbl],
+                                              visual={"component_table_complete": True}))
+        self.assertEqual(out50_a.label, "reject")
+        self.assertEqual(out50_a.evidence, out50_b.evidence)
+        self.assertEqual([e["material_id"] for e in out50_a.evidence], ["c2", "c1"])
+
+    def test_r054_cert_conflict_lists_both_materials(self):
+        t54 = task("R054", materials=[("c1", "certificate_pages", 1),
+                                      ("c2", "certificate_pages", 1)])
+        p = Perception(fields=[
+            F("c1", 1, "材料编号", "QLAB-123456"),
+            F("c1", 1, "联系方名称", "甲方"),
+            F("c2", 1, "材料编号", "QLAB-123456"),
+            F("c2", 1, "联系方名称", "乙方"),
+        ])
+        out = run("R054", t54, p)
+        self.assertEqual(out.label, "ambiguous")
+        self.assertEqual(out.reason_code, "same_number_conflict")
+        mids = {e["material_id"] for e in out.evidence}
+        self.assertEqual(mids, {"c1", "c2"})
+
+
 if __name__ == "__main__":
     unittest.main()

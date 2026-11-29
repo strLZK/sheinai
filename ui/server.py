@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import threading
@@ -27,11 +28,63 @@ STATE = ROOT / "ui" / "state.json"
 RUNS = ROOT / "ui" / "runs"
 JOBS_DIR = ROOT / "ui" / "jobs"
 VERSIONS = ROOT / "ui" / "versions"
-DEFAULT_RULES = ROOT / "O2_AI商品审核官_资料包" / "04_最小对接样例" / "rules.jsonl"
-DEFAULT_CONFIG = ROOT / "O2_AI商品审核官_资料包" / "04_最小对接样例" / "config.json"
-DEFAULT_DATA = ROOT / "O2_AI商品审核官_资料包" / "03_公开开发集" / "inputs"
-DEFAULT_GOLD = ROOT / "O2_AI商品审核官_资料包" / "03_公开开发集" / "references" / "audit_gold.jsonl"
+KIT_DIR = Path(os.environ["O2_KIT_DIR"]) if os.environ.get("O2_KIT_DIR") else (ROOT / "O2_AI商品审核官_资料包")
+DEFAULT_RULES = Path(os.environ["O2_RULES"]) if os.environ.get("O2_RULES") else (KIT_DIR / "04_最小对接样例" / "rules.jsonl")
+DEFAULT_CONFIG = Path(os.environ["O2_CONFIG"]) if os.environ.get("O2_CONFIG") else (KIT_DIR / "04_最小对接样例" / "config.json")
+DEFAULT_DATA = Path(os.environ["O2_DATA_ROOT"]) if os.environ.get("O2_DATA_ROOT") else (KIT_DIR / "03_公开开发集" / "inputs")
+DEFAULT_GOLD = Path(os.environ["O2_REFERENCES"]) if os.environ.get("O2_REFERENCES") else (KIT_DIR / "03_公开开发集" / "references" / "audit_gold.jsonl")
 BUILD = ROOT / "build"
+
+
+def configure_paths(kit: str | None = None, rules: str | None = None,
+                    config: str | None = None, data_root: str | None = None,
+                    references: str | None = None) -> None:
+    """允许通过 CLI 参数覆盖外部资料/数据路径，不依赖仓库内是否存在资料包。"""
+    global KIT_DIR, DEFAULT_RULES, DEFAULT_CONFIG, DEFAULT_DATA, DEFAULT_GOLD
+    if kit:
+        KIT_DIR = Path(kit).resolve()
+        DEFAULT_RULES = KIT_DIR / "04_最小对接样例" / "rules.jsonl"
+        DEFAULT_CONFIG = KIT_DIR / "04_最小对接样例" / "config.json"
+        DEFAULT_DATA = KIT_DIR / "03_公开开发集" / "inputs"
+        DEFAULT_GOLD = KIT_DIR / "03_公开开发集" / "references" / "audit_gold.jsonl"
+    if rules:
+        DEFAULT_RULES = Path(rules).resolve()
+    if config:
+        DEFAULT_CONFIG = Path(config).resolve()
+    if data_root:
+        DEFAULT_DATA = Path(data_root).resolve()
+    if references:
+        DEFAULT_GOLD = Path(references).resolve()
+
+
+def _resolved_rules_path() -> Path:
+    state = load_state()
+    saved = state.get("rules_path")
+    if saved and Path(saved).exists():
+        return Path(saved)
+    return DEFAULT_RULES
+
+
+def _rules_from_artifacts(adir: Path) -> list[dict]:
+    """当外部 rules.jsonl 不在提交包内时，直接从已编译产物读取规则清单。"""
+    rules_dir = adir / "engine" / "rules"
+    if not rules_dir.exists():
+        return []
+    items = []
+    for p in sorted(rules_dir.glob("*.json")):
+        try:
+            a = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if a.get("rule_id") and a.get("version"):
+            items.append({
+                "rule_id": a["rule_id"],
+                "version": a["version"],
+                "title": a.get("title", ""),
+                "rule_text": a.get("rule_text", ""),
+                "line": 0,
+            })
+    return items
 
 PLUGINS = {
     "conclusion": {"module": "plugins.conclusion:evaluate", "label": "结论质量", "enabled": True},
@@ -92,8 +145,17 @@ def ensure_baseline() -> str:
     if (BUILD / "artifact_manifest.json").exists():
         shutil.copytree(BUILD, dst)
     else:
+        rules_path = _resolved_rules_path()
+        if not rules_path.exists():
+            raise FileNotFoundError(
+                f"未找到预构建产物 {BUILD}，也未找到规则文件 {rules_path}；请通过 --rules/--kit 指定。"
+            )
         from audit.build import compile_rules
-        compile_rules.build(DEFAULT_RULES, DEFAULT_CONFIG, dst, force=True)
+        cfg_path = DEFAULT_CONFIG
+        if not cfg_path.exists():
+            cfg_path = dst.parent / "_empty_config.json"
+            cfg_path.write_text("{}\n", encoding="utf-8")
+        compile_rules.build(rules_path, cfg_path, dst, force=True)
     state["baseline_version"] = vid
     state["active_version"] = vid
     save_state(state)
@@ -118,8 +180,20 @@ def new_version(label: str, source: Path | None = None) -> tuple[str, Path]:
     if source is not None:
         shutil.copytree(source, dst)
     else:
+        rules_path = _resolved_rules_path()
+        if not rules_path.exists():
+            if (BUILD / "artifact_manifest.json").exists():
+                shutil.copytree(BUILD, dst)
+                return vid, dst
+            raise FileNotFoundError(
+                f"未找到规则文件 {rules_path}；请通过 --rules/--kit 指定，或先导入规则文件。"
+            )
         from audit.build import compile_rules
-        compile_rules.build(DEFAULT_RULES, DEFAULT_CONFIG, dst, force=True)
+        cfg_path = DEFAULT_CONFIG
+        if not cfg_path.exists():
+            cfg_path = VERSIONS / "_empty_config.json"
+            cfg_path.write_text("{}\n", encoding="utf-8")
+        compile_rules.build(rules_path, cfg_path, dst, force=True)
     return vid, dst
 
 
@@ -181,7 +255,11 @@ def build_one(rule_id: str | None, version: str | None) -> dict:
     if not manifest_path.exists():
         return {"ok": False, "error": "version_manifest_missing"}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    rules = read_jsonl(DEFAULT_RULES)
+    rules_path = _resolved_rules_path()
+    if rules_path.exists():
+        rules = read_jsonl(rules_path)
+    else:
+        rules = _rules_from_artifacts(adir)
     target = [r for r in rules if r["rule_id"] == rule_id and (version is None or r["version"] == version)]
     if not target:
         return {"ok": False, "error": "rule_not_found"}
@@ -202,24 +280,29 @@ def build_one(rule_id: str | None, version: str | None) -> dict:
             "rules": [f"{r['rule_id']}@{r['version']}" for r in target]}
 
 
-def run_infer(perceiver: str, limit: int) -> dict:
+def run_infer(perceiver: str, limit: int, data_root: str | None = None) -> dict:
     from audit.commands.infer import infer
     from audit.config import load_env
 
     load_env(ROOT / ".env")
+    root = Path(data_root) if data_root else DEFAULT_DATA
+    input_file = root / "audit_inputs.jsonl"
+    if not input_file.exists():
+        return {"error": "input_not_found", "path": str(input_file),
+                "hint": "未找到审核输入文件；请启动时通过 --data-root 或 --kit 指定数据目录。"}
     RUNS.mkdir(parents=True, exist_ok=True)
     vid, adir = active_version()
     name = time.strftime("%Y%m%d-%H%M%S") + f"-{perceiver}"
     out = RUNS / f"{name}.jsonl"
-    tasks = rows(DEFAULT_DATA / "audit_inputs.jsonl")[:limit] if limit else rows(DEFAULT_DATA / "audit_inputs.jsonl")
+    tasks = rows(input_file)[:limit] if limit else rows(input_file)
     tmp_input = RUNS / f"{name}.input.jsonl"
     tmp_input.write_text("".join(json.dumps(t, ensure_ascii=False) + "\n" for t in tasks), encoding="utf-8")
     perceiver_obj = None
     if perceiver == "vlm":
         from audit.perceive.vlm import from_env
 
-        perceiver_obj = from_env(DEFAULT_DATA, cache_dir=ROOT / "out" / "cache")
-    infer(tmp_input, adir, out, perceiver=perceiver_obj, data_root=DEFAULT_DATA)
+        perceiver_obj = from_env(root, cache_dir=ROOT / "out" / "cache")
+    infer(tmp_input, adir, out, perceiver=perceiver_obj, data_root=root)
     state = load_state()
     state.setdefault("run_versions", {})[out.name] = vid
     save_state(state)
@@ -255,7 +338,18 @@ def unit_detail(unit_id: str) -> dict:
     preds = {r["audit_unit_id"]: r for r in rows(run)}
     if unit_id not in preds:
         return {"error": "unit_not_found"}
-    task = next((t for t in rows(DEFAULT_DATA / "audit_inputs.jsonl") if t["audit_unit_id"] == unit_id), None)
+    run_input = run.with_suffix(".input.jsonl")
+    task = next((t for t in rows(run_input) if t["audit_unit_id"] == unit_id), None)
+    if task is None:
+        task = next((t for t in rows(DEFAULT_DATA / "audit_inputs.jsonl") if t["audit_unit_id"] == unit_id), None)
+    if task is None:
+        pred = preds[unit_id]
+        task = {
+            "audit_unit_id": unit_id,
+            "rule_id": pred.get("rule_id", ""),
+            "rule_version": pred.get("rule_version", ""),
+            "materials": [],
+        }
     adir = version_dir_for_run(run, list(preds.values()))
     artifacts = {}
     for p in (adir / "engine" / "rules").glob("*.json"):
@@ -304,11 +398,16 @@ def compare_runs(baseline_run: str, candidate_run: str) -> dict:
     cand = RUNS / candidate_run
     if not base.exists() or not cand.exists():
         return {"error": "run_not_found"}
+    inputs_path = DEFAULT_DATA / "audit_inputs.jsonl"
+    if not inputs_path.exists() or not DEFAULT_GOLD.exists():
+        missing = [str(p) for p in (inputs_path, DEFAULT_GOLD) if not p.exists()]
+        return {"error": "data_not_found", "missing": missing,
+                "hint": "请启动时通过 --data-root/--references 或 --kit 指定数据与真值路径。"}
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "diff.json"
         proc = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "compare_runs.py"),
-             "--inputs", str(DEFAULT_DATA / "audit_inputs.jsonl"),
+             "--inputs", str(inputs_path),
              "--references", str(DEFAULT_GOLD),
              "--baseline", str(base), "--candidate", str(cand), "--out", str(out)],
             cwd=str(ROOT), capture_output=True, text=True, timeout=120,
@@ -347,8 +446,13 @@ def evaluate_plugin(plugin_id: str) -> dict:
     run = latest_run(state)
     if not run or not run.exists():
         return {"error": "no_run"}
+    inputs_path = DEFAULT_DATA / "audit_inputs.jsonl"
+    if not inputs_path.exists() or not DEFAULT_GOLD.exists():
+        missing = [str(p) for p in (inputs_path, DEFAULT_GOLD) if not p.exists()]
+        return {"error": "data_not_found", "missing": missing,
+                "hint": "请启动时通过 --data-root/--references 或 --kit 指定数据与真值路径。"}
     out = ROOT / "ui" / f"report-{plugin_id}.json"
-    return evaluate(PLUGINS[plugin_id]["module"], DEFAULT_DATA / "audit_inputs.jsonl",
+    return evaluate(PLUGINS[plugin_id]["module"], inputs_path,
                     run, DEFAULT_GOLD, out, root=ROOT)
 
 
@@ -402,9 +506,15 @@ def start_job(perceiver: str, limit: int, data_root: str | None = None) -> dict:
     from audit.jobs import Job
 
     root = Path(data_root) if data_root else DEFAULT_DATA
-    tasks = rows(root / "audit_inputs.jsonl")
+    input_file = root / "audit_inputs.jsonl"
+    if not input_file.exists():
+        return {"error": "input_not_found", "path": str(input_file),
+                "hint": "未找到审核输入文件；请启动时通过 --data-root 或 --kit 指定数据目录。"}
+    tasks = rows(input_file)
     if limit:
         tasks = tasks[:limit]
+    if not tasks:
+        return {"error": "empty_input", "path": str(input_file)}
     job_root = JOBS_DIR / (time.strftime("%Y%m%d-%H%M%S") + f"-infer-{perceiver}")
     job = Job(job_root, "infer", [t["audit_unit_id"] for t in tasks])
     job.state["data_root"] = str(root)
@@ -485,20 +595,22 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 return self._json(load_state())
             if path == "/api/rules":
-                state = load_state()
-                import_rules(DEFAULT_RULES)
                 manifest = {}
                 _, adir = active_version()
                 mp = adir / "artifact_manifest.json"
                 if mp.exists():
                     manifest = {f"{e['rule_id']}@{e['rule_version']}": e
                                 for e in json.loads(mp.read_text(encoding="utf-8"))["entries"]}
+                rules_path = _resolved_rules_path()
+                raw_items = (import_rules(rules_path).get("items", [])
+                             if rules_path.exists() else _rules_from_artifacts(adir))
                 items = [dict(r, built=f"{r['rule_id']}@{r['version']}" in manifest,
                               artifact_version=manifest.get(f"{r['rule_id']}@{r['version']}", {}).get("artifact_version"),
                               sha256=manifest.get(f"{r['rule_id']}@{r['version']}", {}).get("sha256", "")[:12])
-                         for r in import_rules(DEFAULT_RULES).get("items", [])]
+                         for r in raw_items]
                 return self._json({"rules": items, "count": len(items),
-                                   "built": sum(1 for i in items if i["built"])})
+                                   "built": sum(1 for i in items if i["built"]),
+                                   "source": str(rules_path) if rules_path.exists() else str(adir / "engine" / "rules")})
             if path == "/api/units":
                 state = load_state()
                 run = latest_run(state)
@@ -566,9 +678,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "busy"}, 409)
             try:
                 if path == "/api/rules/import":
-                    result = import_rules(Path(body.get("path") or DEFAULT_RULES))
+                    explicit = body.get("path")
+                    if explicit:
+                        target = Path(explicit)
+                        result = import_rules(target)
+                    else:
+                        target = _resolved_rules_path()
+                        if target.exists():
+                            result = import_rules(target)
+                        else:
+                            _, adir = active_version()
+                            items = _rules_from_artifacts(adir)
+                            result = {"total": len(items), "unique": len(items),
+                                      "errors": [], "items": items,
+                                      "source": "artifacts"}
                     state = load_state()
                     state["imported_rules"] = result["unique"]
+                    if explicit and result["unique"] > 0 and Path(explicit).exists():
+                        state["rules_path"] = str(Path(explicit).resolve())
                     save_state(state)
                     return self._json(result)
                 if path == "/api/build":
@@ -578,7 +705,10 @@ class Handler(BaseHTTPRequestHandler):
                     set_active(vid)
                     return self._json({"ok": True, "built": "all", "version": vid})
                 if path == "/api/infer":
-                    result = run_infer(body.get("perceiver", "null"), int(body.get("limit") or 0))
+                    result = run_infer(body.get("perceiver", "null"), int(body.get("limit") or 0),
+                                       body.get("data_root"))
+                    if "error" in result:
+                        return self._json(result, 400)
                     state = load_state()
                     state["last_infer"] = result["run"]
                     state["runs"].append(result["run"])
@@ -632,9 +762,17 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--kit", default=None, help="资料包根目录（自动推导 rules/config/data-root/references）")
+    ap.add_argument("--rules", default=None, help="rules.jsonl 路径（不指定且不存在时自动读取已编译产物）")
+    ap.add_argument("--config", default=None, help="config.json 路径")
+    ap.add_argument("--data-root", default=None, help="包含 audit_inputs.jsonl 与图片的数据目录")
+    ap.add_argument("--references", default=None, help="audit_gold.jsonl 路径（供评测/对比）")
     args = ap.parse_args()
+    configure_paths(args.kit, args.rules, args.config, args.data_root, args.references)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"O2 audit UI -> http://127.0.0.1:{args.port}")
+    if not DEFAULT_DATA.exists():
+        print(f"[note] data_root not found ({DEFAULT_DATA}); pass --kit or --data-root to run infer/evaluate.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

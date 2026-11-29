@@ -41,6 +41,10 @@ class Perception:
     def by_key(self, key: str) -> list[ExtractedField]:
         return [f for f in self.fields if f.key == key]
 
+    def values(self, key: str) -> list[ExtractedField]:
+        """返回该字段所有可读且非空的抽取结果。"""
+        return [f for f in self.fields if f.key == key and f.readable and f.value]
+
     def get(self, key: str) -> ExtractedField | None:
         hits = self.by_key(key)
         return hits[0] if hits else None

@@ -47,8 +47,10 @@ def cmd_infer(args) -> int:
     stats = infer_cmd.infer(
         Path(args.input), Path(args.artifacts), Path(args.out),
         perceiver=perceiver, data_root=Path(args.data_root) if args.data_root else None,
+        resume=args.resume, max_error_retries=args.max_error_retries,
     )
-    print(f"wrote {stats['units']} predictions -> {args.out}")
+    print(f"wrote {stats['written']}/{stats['units']} predictions "
+          f"(processed {stats['processed']}, skipped {stats['done_before']}) -> {args.out}")
     return 0
 
 
@@ -110,6 +112,8 @@ def main(argv=None) -> int:
     p.add_argument("--perceiver", choices=["null", "vlm"], default="null")
     p.add_argument("--data-root", default=None, help="materials 的相对路径根目录（默认取 input 所在目录）")
     p.add_argument("--cache", default=None, help="感知缓存目录")
+    p.add_argument("--resume", action="store_true", help="续跑已有输出，跳过已完成单元，error 单元最多重试 2 次")
+    p.add_argument("--max-error-retries", type=int, default=2, help="续跑时单个 error 单元最多重试次数（默认 2）")
     p.set_defaults(func=cmd_infer)
 
     p = sub.add_parser("annotate")

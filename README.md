@@ -6,10 +6,10 @@
 ## 运行环境
 
 - Python 3.10+（开发与验证使用 3.10.11）
-- 核心运行**仅用标准库**；以下依赖只在工具链中使用：
-  - `pillow`：扰动集生成、图片降采样
-  - `python-docx`：生成提交文档
-  - `pypdf`：合并 PDF
+- 依赖划分（版本已全部锁定于 `requirements.txt`，含传递依赖）：
+  - 核心判定层与纯规则模式**仅用标准库**
+  - `pillow`（运行时依赖）：使用 `--perceiver vlm` 时必需（R021 局部图像遮挡核验）；图片降采样与扰动集生成亦使用
+  - `python-docx`（工具链依赖，含传递依赖 `lxml`、`typing-extensions`）：生成提交 Word 文档
 - 视觉模型：Qwen4-Max（DashScope OpenAI 兼容接口），需自备密钥
 
 ```bash
@@ -52,6 +52,10 @@ python eval/local.py --inputs <inputs> --references <gold> --predictions out/pre
 
 ```bash
 python ui/server.py --port 8765   # http://127.0.0.1:8765
+# 无本地资料包（如在解压后的提交包内）也可直接启动并浏览规则/版本/构建；
+# 如需在界面内运行推理或评测，可通过 --kit 或分别指定路径：
+python ui/server.py --port 8765 --kit <资料包目录>
+# 或单独指定：--rules <rules.jsonl> --data-root <inputs目录> --references <audit_gold.jsonl>
 ```
 
 ## 目录

@@ -20,7 +20,7 @@ from audit.engine.normalize import (
     nfkc,
     parse_date,
 )
-from audit.perceive.base import Perception
+from audit.perceive.base import ExtractedField, Perception
 
 PASS = "pass"
 
@@ -40,14 +40,65 @@ class Ctx:
         return self.task["review_date"]
 
 
-def _ev(key: str, fact: str, percept: Perception) -> list[dict]:
-    f = percept.get(key)
+def _material_order(ctx: Ctx) -> dict[tuple[str, int], int]:
+    return {
+        (m["material_id"], m.get("page_index", 1)): idx
+        for idx, m in enumerate(ctx.task.get("materials") or [])
+    }
+
+
+def _fields(ctx: Ctx, key: str) -> list[ExtractedField]:
+    """返回该字段所有可读且非空的抽取结果，按任务材料顺序确定性排序（与模型返回顺序无关）。"""
+    order = _material_order(ctx)
+    return sorted(
+        ctx.percept.values(key),
+        key=lambda f: (order.get((f.material_id, f.page_index), len(order)),
+                       f.material_id, f.page_index, nfkc(f.value or "")),
+    )
+
+
+def _ev_field(f: ExtractedField | None, fact: str) -> list[dict]:
     if not f or not f.material_id:
         return []
     item = {"material_id": f.material_id, "page_index": f.page_index, "fact": fact}
     if f.bbox:
         item["bbox"] = list(f.bbox)
     return [item]
+
+
+def _dedup_ev(items: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        sig = json.dumps(item, sort_keys=True, ensure_ascii=False)
+        if sig not in seen:
+            seen.add(sig)
+            out.append(item)
+    return out
+
+
+def _ev_many(fields: list[ExtractedField], label: str | None = None,
+             suffix: str = "") -> list[dict]:
+    items: list[dict] = []
+    for f in fields:
+        name = label or f.key
+        items.extend(_ev_field(f, f"{name}={f.value}{suffix}"))
+    return _dedup_ev(items)
+
+
+def _ev_absent(ctx: Ctx, key: str, fact_tpl: str = "区域完整可见，但缺少“{key}”") -> list[dict]:
+    """若 absent 记录了具体材料，则指向该材料，而非回退到 materials[0]。"""
+    pages = {m["material_id"]: m.get("page_index", 1) for m in ctx.task.get("materials") or []}
+    order = {m["material_id"]: idx for idx, m in enumerate(ctx.task.get("materials") or [])}
+    mids = sorted({mid for mid, k in ctx.percept.absent if k == key and mid in pages},
+                  key=lambda mid: (order.get(mid, len(order)), mid))
+    return [{"material_id": mid, "page_index": pages[mid], "fact": fact_tpl.format(key=key)}
+            for mid in mids]
+
+
+def _ev(key: str, fact: str, percept: Perception) -> list[dict]:
+    f = percept.get(key)
+    return _ev_field(f, fact)
 
 
 def _fallback(task: dict, fact: str) -> list[dict]:
@@ -58,58 +109,78 @@ def _fallback(task: dict, fact: str) -> list[dict]:
 
 
 def _value(ctx: Ctx, key: str):
-    f = ctx.percept.get(key)
-    if not f or not f.readable or not f.value:
-        return None
-    return f.value
+    hits = _fields(ctx, key)
+    return hits[0].value if hits else None
 
 
 # ---------------------------------------------------------------- 字段类
 
 def t_field_present(ctx: Ctx, chk: dict):
     key = chk["field"]
-    if _value(ctx, key) is not None:
-        return PASS, "", "", _ev(key, f"{key}={_value(ctx, key)}", ctx.percept)
+    hits = _fields(ctx, key)
+    if hits:
+        return PASS, "", "", _ev_many(hits, label=key)
     if any(k == key for _, k in ctx.percept.absent):
-        return "fail", chk.get("code", "field_missing"), f"区域完整可见，但缺少“{key}”字段。", []
+        return "fail", chk.get("code", "field_missing"), f"区域完整可见，但缺少“{key}”字段。", _ev_absent(ctx, key)
     return "unknown", "field_unreadable", f"“{key}”不可读或未检出。", []
 
 
 def t_field_regex(ctx: Ctx, chk: dict):
     key, pattern = chk["field"], chk["pattern"]
-    value = _value(ctx, key)
-    if value is None:
+    hits = _fields(ctx, key)
+    if not hits:
         if chk.get("missing_is_fail") and any(k == key for _, k in ctx.percept.absent):
-            return "fail", chk["code"], f"区域完整可见，但缺少“{key}”。", []
+            return "fail", chk["code"], f"区域完整可见，但缺少“{key}”。", _ev_absent(ctx, key)
         return "unknown", "field_unreadable", f"“{key}”不可读或未检出。", []
-    ok = re.match(pattern, nfkc(value))
-    if not ok:
-        return "fail", chk["code"], f"“{key}”={value!r} 不符合规定结构。", _ev(key, f"{key}={value}", ctx.percept)
-    if chk.get("date_part") and parse_date(
-        f"{ok.group(1)[:4]}-{ok.group(1)[4:6]}-{ok.group(1)[6:8]}"
-    ) is None:
-        return "fail", chk["code"], f"“{key}”={value!r} 含非法日期。", _ev(key, f"{key}={value}", ctx.percept)
-    return PASS, "", "", _ev(key, f"{key}={value}", ctx.percept)
+    bad: list[tuple[ExtractedField, str]] = []
+    good: list[ExtractedField] = []
+    for f in hits:
+        ok = re.match(pattern, nfkc(f.value))
+        if not ok:
+            bad.append((f, "不符合规定结构"))
+        elif chk.get("date_part") and parse_date(
+            f"{ok.group(1)[:4]}-{ok.group(1)[4:6]}-{ok.group(1)[6:8]}"
+        ) is None:
+            bad.append((f, "含非法日期"))
+        else:
+            good.append(f)
+    if bad:
+        ev: list[dict] = []
+        for f, why in bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（{why}）"))
+        ev.extend(_ev_many(good, label=key, suffix="（对照）"))
+        first_f, first_why = bad[0]
+        reason = f"“{key}”={first_f.value!r} {first_why}。"
+        return "fail", chk["code"], reason, _dedup_ev(ev)
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 def t_model_match(ctx: Ctx, chk: dict):
     key = chk.get("field", "型号")
+    alt_key = chk.get("fallback_field", "兼容型号")
     declared = ctx.meta.get("declared_model")
-    value = _value(ctx, key)
-    alt = _value(ctx, chk.get("fallback_field", "兼容型号"))
-    if value is None:
+    hits = _fields(ctx, key)
+    alts = _fields(ctx, alt_key)
+    if not hits:
         absent = any(k == key for _, k in ctx.percept.absent)
         if absent:
-            if alt is not None and declared and model_key(alt) == model_key(declared):
-                return ("fail", chk.get("code", "only_compatible"),
-                        f"申报型号 {declared} 只出现在“兼容型号”中，主型号未标注。",
-                        _ev(chk.get("fallback_field", "兼容型号"), f"兼容型号={alt}", ctx.percept))
-            return "fail", "model_missing", f"标签完整可见，但缺少“{key}”字段。", []
+            if declared:
+                matched_alts = [f for f in alts if model_key(f.value) == model_key(declared)]
+                if matched_alts:
+                    return ("fail", chk.get("code", "only_compatible"),
+                            f"申报型号 {declared} 只出现在“{alt_key}”中，主型号未标注。",
+                            _dedup_ev(_ev_many(matched_alts, label=alt_key) + _ev_absent(ctx, key)))
+            return "fail", "model_missing", f"标签完整可见，但缺少“{key}”字段。", _ev_absent(ctx, key)
         return "unknown", "model_unreadable", "主型号不可读或未标注。", []
-    if declared and model_key(value) != model_key(declared):
-        return ("fail", chk.get("code", "model_mismatch"),
-                f"主型号 {value} 与申报型号 {declared} 不一致。", _ev(key, f"{key}={value}", ctx.percept))
-    return PASS, "", "", _ev(key, f"{key}={value}", ctx.percept)
+    if declared:
+        bad = [f for f in hits if model_key(f.value) != model_key(declared)]
+        good = [f for f in hits if model_key(f.value) == model_key(declared)]
+        if bad:
+            ev = _ev_many(bad, label=key, suffix=f"（与申报型号 {declared} 不一致）")
+            ev.extend(_ev_many(good, label=key, suffix="（对照）"))
+            return ("fail", chk.get("code", "model_mismatch"),
+                    f"主型号 {bad[0].value} 与申报型号 {declared} 不一致。", _dedup_ev(ev))
+    return PASS, "", "", _ev_many(hits, label=key)
 
 
 def t_same_material(ctx: Ctx, chk: dict):
@@ -269,60 +340,90 @@ def t_weight_diff(ctx: Ctx, chk: dict):
         v = float(m.group(1))
         return v * 1000 if m.group(2) in ("kg", "千克") else v
 
-    a = grams(_value(ctx, chk["fields"][0]))
-    b = grams(_value(ctx, chk["fields"][1]))
-    if not a or not b or a <= 0 or b <= 0:
-        return "unknown", "weight_unreadable", "正/背面标称重量不可读或非正数。", []
-    bigger = max(a, b)
-    diff = abs(a - b)
-    if diff > bigger * chk.get("tolerance", 0.01) + 1e-9:
-        return ("fail", "weight_mismatch",
-                f"正面 {a:g} g 与背面 {b:g} g 相差超过较大值的 1%。", [])
-    return PASS, "", "", []
+    a_key, b_key = chk["fields"][0], chk["fields"][1]
+    a_hits = [(f, grams(f.value)) for f in _fields(ctx, a_key)]
+    b_hits = [(f, grams(f.value)) for f in _fields(ctx, b_key)]
+    a_valid = [(f, v) for f, v in a_hits if v is not None and v > 0]
+    b_valid = [(f, v) for f, v in b_hits if v is not None and v > 0]
+    if not a_valid or not b_valid:
+        ev = _dedup_ev(_ev_many([f for f, _ in a_hits], label=a_key)
+                       + _ev_many([f for f, _ in b_hits], label=b_key))
+        return "unknown", "weight_unreadable", "正/背面标称重量不可读或非正数。", ev
+    tol = chk.get("tolerance", 0.01)
+    for fa, a in a_valid:
+        for fb, b in b_valid:
+            bigger = max(a, b)
+            if abs(a - b) > bigger * tol + 1e-9:
+                ev = _dedup_ev(_ev_field(fa, f"{a_key}={fa.value}")
+                               + _ev_field(fb, f"{b_key}={fb.value}"))
+                return ("fail", "weight_mismatch",
+                        f"正面 {a:g} g 与背面 {b:g} g 相差超过较大值的 1%。", ev)
+    ev = _dedup_ev(_ev_many([f for f, _ in a_valid], label=a_key)
+                   + _ev_many([f for f, _ in b_valid], label=b_key))
+    return PASS, "", "", ev
 
 
 def t_language(ctx: Ctx, chk: dict):
     mode = ctx.meta.get("language_mode")
     zh_key = chk.get("zh_field", "中文语句")
     en_key = chk.get("en_field", "英文语句")
-    zh, en = _value(ctx, zh_key), _value(ctx, en_key)
+    zh_hits, en_hits = _fields(ctx, zh_key), _fields(ctx, en_key)
     absent = {k for _, k in ctx.percept.absent}
     if mode is None:
         return "unknown", "language_unknown", "任务未给出语言模式。", []
     need_zh = mode in ("中文", "双语")
     need_en = mode in ("英文", "双语")
-    for key, need in ((zh_key, need_zh), (en_key, need_en)):
-        if not need:
+
+    # 已证实的不满足优先于影响结论的未知（总则 §2）
+    if need_zh and zh_hits:
+        bad_zh = [f for f in zh_hits if "保持干燥" not in nfkc(f.value)]
+        good_zh = [f for f in zh_hits if "保持干燥" in nfkc(f.value)]
+        if bad_zh:
+            ev = _dedup_ev(_ev_many(bad_zh, label=zh_key, suffix="（缺少“保持干燥”）")
+                           + _ev_many(good_zh, label=zh_key, suffix="（对照）"))
+            return "fail", "language_missing", f"中文模式缺少“保持干燥”，实际读取到 {bad_zh[0].value!r}。", ev
+    if need_en and en_hits:
+        bad_en = [f for f in en_hits if nfkc(f.value) != "Keep dry"]
+        good_en = [f for f in en_hits if nfkc(f.value) == "Keep dry"]
+        if bad_en:
+            ev = _dedup_ev(_ev_many(bad_en, label=en_key, suffix="（须精确为 Keep dry）")
+                           + _ev_many(good_en, label=en_key, suffix="（对照）"))
+            return "fail", "language_case", f"英文关键句须精确为 “Keep dry”，实际读取到 {bad_en[0].value!r}。", ev
+
+    for key, need, hits in ((zh_key, need_zh, zh_hits), (en_key, need_en, en_hits)):
+        if not need or hits:
             continue
-        if _value(ctx, key) is None:
-            if key in absent:
-                return "fail", "language_missing", f"文字区域清晰可见，但缺少“{key}”对应的关键句。", []
-            return "unknown", "language_unreadable", f"“{key}”不可读。", []
-    if need_zh and "保持干燥" not in nfkc(zh):
-        return "fail", "language_missing", f"中文模式缺少“保持干燥”，实际读取到 {zh!r}。", []
-    if need_en and nfkc(en) != "Keep dry":
-        return "fail", "language_case", f"英文关键句须精确为 “Keep dry”，实际读取到 {en!r}。", []
-    return PASS, "", "", []
+        if key in absent:
+            return "fail", "language_missing", f"文字区域清晰可见，但缺少“{key}”对应的关键句。", _ev_absent(ctx, key)
+        return "unknown", "language_unreadable", f"“{key}”不可读。", []
+    ev = _dedup_ev((_ev_many(zh_hits, label=zh_key) if need_zh else [])
+                   + (_ev_many(en_hits, label=en_key) if need_en else []))
+    return PASS, "", "", ev
 
 
 def t_withdrawal(ctx: Ctx, chk: dict):
     w = ctx.meta.get("withdrawal_date")
     if not w:
         return PASS, "", "", []
-    review, issued = parse_date(ctx.review), None
+    review = parse_date(ctx.review)
     wd = parse_date(w)
+    issued, issued_f = None, None
     for key in chk.get("issue_fields", ["签发日", "有效起始日"]):
-        v = _value(ctx, key)
-        if v and parse_date(v):
-            issued = parse_date(v)
+        for f in _fields(ctx, key):
+            d = parse_date(f.value)
+            if d:
+                issued, issued_f = d, f
+                break
+        if issued:
             break
+    ev = _ev_field(issued_f, f"{issued_f.key}={issued_f.value}") if issued_f else []
     if wd is None:
-        return "unknown", "withdrawal_unreadable", "撤回日期不可读。", []
+        return "unknown", "withdrawal_unreadable", "撤回日期不可读。", ev
     if issued and wd < issued:
-        return "unknown", "withdrawal_before_issue", f"撤回日 {w} 早于签发日，无法按本条判断。", []
+        return "unknown", "withdrawal_before_issue", f"撤回日 {w} 早于签发日，无法按本条判断。", ev
     if review and review >= wd:
-        return "fail", "withdrawn", f"审核基准日 {ctx.review} 不早于撤回日 {w}。", []
-    return PASS, "", "", []
+        return "fail", "withdrawn", f"审核基准日 {ctx.review} 不早于撤回日 {w}。", ev
+    return PASS, "", "", ev
 
 
 # ---------------------------------------------------------------- 结构类
@@ -448,32 +549,58 @@ def t_occlusion(ctx: Ctx, chk: dict):
 
 def t_declared_pairs(ctx: Ctx, chk: dict):
     complete = ctx.percept.visual.get("component_table_complete")
-    raw = _value(ctx, chk.get("field", "组件表"))
+    key = chk.get("field", "组件表")
+    hits = _fields(ctx, key)
     declared = ctx.meta.get("declared_components") or []
-    if raw is None:
+    if not hits:
         return "unknown", "table_unreadable", "证明文件组件表不可读。", []
-    try:
-        got = json.loads(raw)
-        if isinstance(got, dict):
-            got = got.get("rows") or got.get("components") or []
-        pairs = {str(x["component_id"]): str(x["model"]) for x in got}
-    except Exception:  # noqa: BLE001
-        return "unknown", "table_unreadable", "组件表无法结构化解析。", []
     want = {str(x["component_id"]): str(x["model"]) for x in declared}
-    swapped = sorted(k for k in set(pairs) & set(want) if model_key(pairs[k]) != model_key(want[k]))
-    if swapped:
-        ev = _ev(chk.get("field", "组件表"), f"组件表={raw}", ctx.percept)
+    parsed: list[tuple[ExtractedField, dict[str, str]]] = []
+    for f in hits:
+        try:
+            got = json.loads(f.value)
+            if isinstance(got, dict):
+                got = got.get("rows") or got.get("components") or []
+            pairs = {str(x["component_id"]): str(x["model"]) for x in got}
+            parsed.append((f, pairs))
+        except Exception:  # noqa: BLE001
+            continue
+    if not parsed:
+        return "unknown", "table_unreadable", "组件表无法结构化解析。", _ev_many(hits, label=key)
+
+    swapped_bad = []
+    swapped_good = []
+    for f, pairs in parsed:
+        swapped = sorted(k for k in set(pairs) & set(want) if model_key(pairs[k]) != model_key(want[k]))
+        if swapped:
+            swapped_bad.append((f, swapped))
+        else:
+            swapped_good.append(f)
+    if swapped_bad:
+        ev: list[dict] = []
+        for f, swapped in swapped_bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（错配：{swapped}）"))
+        ev.extend(_ev_many(swapped_good, label=key, suffix="（对照）"))
         return ("fail", "component_mismatch",
-                f"组件—型号错配：{swapped}（集合相同但对应关系不成立）。", ev)
+                f"组件—型号错配：{swapped_bad[0][1]}（集合相同但对应关系不成立）。", _dedup_ev(ev))
     if complete is False:
-        return "unknown", "table_incomplete", "组件表存在不可读单元，无法逐项核对。", []
-    if pairs != want:
-        missing = sorted(set(want) - set(pairs))
-        extra = sorted(set(pairs) - set(want))
-        ev = _ev(chk.get("field", "组件表"), f"组件表={raw}", ctx.percept)
+        return "unknown", "table_incomplete", "组件表存在不可读单元，无法逐项核对。", _ev_many([f for f, _ in parsed], label=key)
+    mismatch_bad = []
+    mismatch_good = []
+    for f, pairs in parsed:
+        if pairs != want:
+            mismatch_bad.append((f, sorted(set(want) - set(pairs)), sorted(set(pairs) - set(want))))
+        else:
+            mismatch_good.append(f)
+    if mismatch_bad:
+        ev = []
+        for f, missing, extra in mismatch_bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（缺 {missing}，多 {extra}）"))
+        ev.extend(_ev_many(mismatch_good, label=key, suffix="（对照）"))
+        _, missing, extra = mismatch_bad[0]
         return ("fail", "component_mismatch",
-                f"组件—型号配对不一致：缺 {missing}，多 {extra}。", ev)
-    return PASS, "", "", []
+                f"组件—型号配对不一致：缺 {missing}，多 {extra}。", _dedup_ev(ev))
+    return PASS, "", "", _ev_many([f for f, _ in parsed], label=key)
 
 
 def t_color_conflict(ctx: Ctx, chk: dict):
@@ -507,73 +634,135 @@ def t_undefined_small(ctx: Ctx, chk: dict):
 
 def t_text_contains(ctx: Ctx, chk: dict):
     key = chk["field"]
-    v = _value(ctx, key)
-    if v is None:
+    hits = _fields(ctx, key)
+    if not hits:
         if any(k == key for _, k in ctx.percept.absent):
-            return "fail", chk.get("code", "text_missing"), f"区域完整可见，但缺少“{key}”。", []
+            return "fail", chk.get("code", "text_missing"), f"区域完整可见，但缺少“{key}”。", _ev_absent(ctx, key)
         return "unknown", "text_unreadable", f"“{key}”不可读。", []
-    text = nfkc(v)
-    forbidden = [f for f in chk.get("forbid", []) if nfkc(f) in text]
-    if forbidden:
-        return "fail", chk.get("code", "text_forbidden"), f"出现了不应同时存在的表述：{forbidden}。", []
-    missing = [m for m in chk.get("must", []) if nfkc(m) not in text]
+    forbid_list = chk.get("forbid", [])
+    bad_forbid = []
+    other_hits = []
+    for f in hits:
+        text = nfkc(f.value)
+        found_bad = [fb for fb in forbid_list if nfkc(fb) in text]
+        if found_bad:
+            bad_forbid.append((f, found_bad))
+        else:
+            other_hits.append(f)
+    if bad_forbid:
+        ev: list[dict] = []
+        for f, found_bad in bad_forbid:
+            ev.extend(_ev_field(f, f"{key}={f.value}（含禁止表述：{found_bad}）"))
+        ev.extend(_ev_many(other_hits, label=key, suffix="（对照）"))
+        return ("fail", chk.get("code", "text_forbidden"),
+                f"出现了不应同时存在的表述：{bad_forbid[0][1]}。", _dedup_ev(ev))
+    combined = "\n".join(nfkc(f.value) for f in hits)
+    missing = [m for m in chk.get("must", []) if nfkc(m) not in combined]
     if missing:
-        return "fail", chk.get("code", "text_missing"), f"缺少必需表述：{missing}。", []
-    return PASS, "", "", _ev(key, f"{key}={v}", ctx.percept)
+        return "fail", chk.get("code", "text_missing"), f"缺少必需表述：{missing}。", _ev_many(hits, label=key)
+    return PASS, "", "", _ev_many(hits, label=key)
 
 
 def t_text_order(ctx: Ctx, chk: dict):
     key = chk["field"]
-    v = _value(ctx, key)
-    if v is None:
+    hits = _fields(ctx, key)
+    if not hits:
         return "unknown", "text_unreadable", f"“{key}”不可读。", []
-    text = nfkc(v)
-    pos = -1
-    for item in chk["sequence"]:
-        idx = text.find(nfkc(item))
-        if idx < 0:
-            return "fail", chk.get("code", "step_missing"), f"缺少步骤：{item}。", []
-        if idx < pos:
-            return "fail", chk.get("code", "step_order"), f"步骤次序与规定不符（{item} 出现在前一步之前）。", []
-        pos = idx
-    return PASS, "", "", _ev(key, f"{key}={v}", ctx.percept)
+    bad: list[tuple[ExtractedField, str, str]] = []
+    good: list[ExtractedField] = []
+    for f in hits:
+        text = nfkc(f.value)
+        pos = -1
+        err = None
+        for item in chk["sequence"]:
+            idx = text.find(nfkc(item))
+            if idx < 0:
+                err = (chk.get("code", "step_missing"), f"缺少步骤：{item}。")
+                break
+            if idx < pos:
+                err = (chk.get("code", "step_order"), f"步骤次序与规定不符（{item} 出现在前一步之前）。")
+                break
+            pos = idx
+        if err:
+            bad.append((f, err[0], err[1]))
+        else:
+            good.append(f)
+    if bad:
+        ev: list[dict] = []
+        for f, _, msg in bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（{msg}）"))
+        ev.extend(_ev_many(good, label=key, suffix="（对照）"))
+        return "fail", bad[0][1], bad[0][2], _dedup_ev(ev)
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 # ---------------------------------------------------------------- 日期类
 
 def t_date_pair(ctx: Ctx, chk: dict):
     start_key, end_key = chk.get("start", "启用日"), chk.get("end", "截止日")
-    s_raw, e_raw = _value(ctx, start_key), _value(ctx, end_key)
-    if s_raw is None or e_raw is None:
-        present = [k for k, v in ((start_key, s_raw), (end_key, e_raw)) if v]
-        if present and chk.get("both_required", True):
-            return "fail", "date_incomplete", f"只给出了一端日期（{present[0]}），另一端缺失。", []
+    s_hits, e_hits = _fields(ctx, start_key), _fields(ctx, end_key)
+    if not s_hits or not e_hits:
+        present = [(start_key, s_hits), (end_key, e_hits)]
+        have = [(k, hs) for k, hs in present if hs]
+        if have and chk.get("both_required", True):
+            k, hs = have[0]
+            return "fail", "date_incomplete", f"只给出了一端日期（{k}），另一端缺失。", _ev_many(hs, label=k)
         return "unknown", "date_unreadable", "日期不可读。", []
-    s, e = parse_date(s_raw), parse_date(e_raw)
-    if s is None or e is None:
-        return "fail", chk.get("code", "date_invalid"), f"日期非法：{s_raw!r} / {e_raw!r}。", []
-    if s > e:
-        return "fail", chk.get("code", "date_disorder"), f"启用日 {s_raw} 晚于截止日 {e_raw}。", []
-    if chk.get("within_review"):
-        if not (s <= parse_date(ctx.review) <= e):
-            return "fail", chk.get("code", "date_out_of_range"), \
-                   f"审核基准日 {ctx.review} 不在 {s_raw}~{e_raw} 内。", []
-    return PASS, "", "", _ev(start_key, f"{start_key}={s_raw}", ctx.percept) + _ev(end_key, f"{end_key}={e_raw}", ctx.percept)
+    review_d = parse_date(ctx.review) if chk.get("within_review") else None
+    all_ev = _dedup_ev(_ev_many(s_hits, label=start_key) + _ev_many(e_hits, label=end_key))
+    for fs in s_hits:
+        for fe in e_hits:
+            pair_ev = _dedup_ev(_ev_field(fs, f"{start_key}={fs.value}") + _ev_field(fe, f"{end_key}={fe.value}"))
+            s, e = parse_date(fs.value), parse_date(fe.value)
+            if s is None or e is None:
+                return "fail", chk.get("code", "date_invalid"), f"日期非法：{fs.value!r} / {fe.value!r}。", pair_ev
+            if s > e:
+                return "fail", chk.get("code", "date_disorder"), f"启用日 {fs.value} 晚于截止日 {fe.value}。", pair_ev
+            if chk.get("within_review") and review_d is not None and not (s <= review_d <= e):
+                return ("fail", chk.get("code", "date_out_of_range"),
+                        f"审核基准日 {ctx.review} 不在 {fs.value}~{fe.value} 内。", pair_ev)
+    return PASS, "", "", all_ev
 
 
 def t_date_window(ctx: Ctx, chk: dict):
-    prod = ctx.meta.get("production_date") or _value(ctx, chk.get("field", "生产日期"))
-    if not prod:
-        return "unknown", "production_unknown", "生产日期未知。", []
-    p, r = parse_date(prod), parse_date(ctx.review)
-    if p is None or r is None:
-        return "unknown", "date_unreadable", "生产日期或审核日期不可读。", []
+    key = chk.get("field", "生产日期")
+    meta_prod = ctx.meta.get("production_date")
+    hits = _fields(ctx, key)
+    r = parse_date(ctx.review)
     days = chk.get("days", 30)
-    if r < p:
-        return "fail", "before_production", f"审核基准日 {ctx.review} 早于生产日 {prod}。", []
-    if (r - p).days > days:
-        return "fail", "window_expired", f"审核基准日距生产日 {(r - p).days} 天，超过 {days} 天。", []
-    return PASS, "", "", []
+    if meta_prod:
+        p = parse_date(meta_prod)
+        if p is None or r is None:
+            return "unknown", "date_unreadable", "生产日期或审核日期不可读。", []
+        if r < p:
+            return "fail", "before_production", f"审核基准日 {ctx.review} 早于生产日 {meta_prod}。", []
+        if (r - p).days > days:
+            return "fail", "window_expired", f"审核基准日距生产日 {(r - p).days} 天，超过 {days} 天。", []
+        return PASS, "", "", []
+    if not hits:
+        return "unknown", "production_unknown", "生产日期未知。", []
+    if r is None:
+        return "unknown", "date_unreadable", "生产日期或审核日期不可读。", _ev_many(hits, label=key)
+    parsed = [(f, parse_date(f.value)) for f in hits]
+    valid = [(f, p) for f, p in parsed if p is not None]
+    if not valid:
+        return "unknown", "date_unreadable", "生产日期或审核日期不可读。", _ev_many(hits, label=key)
+    bad: list[tuple[ExtractedField, str, str]] = []
+    good: list[ExtractedField] = []
+    for f, p in valid:
+        if r < p:
+            bad.append((f, "before_production", f"审核基准日 {ctx.review} 早于生产日 {f.value}。"))
+        elif (r - p).days > days:
+            bad.append((f, "window_expired", f"审核基准日距生产日 {(r - p).days} 天，超过 {days} 天。"))
+        else:
+            good.append(f)
+    if bad:
+        ev: list[dict] = []
+        for f, _, msg in bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（{msg}）"))
+        ev.extend(_ev_many(good, label=key, suffix="（对照）"))
+        return "fail", bad[0][1], bad[0][2], _dedup_ev(ev)
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 # ---------------------------------------------------------------- 数值类
@@ -594,46 +783,61 @@ def _measure(text, scales):
 
 def t_numeric(ctx: Ctx, chk: dict):
     key = chk["field"]
-    raw = _value(ctx, key)
-    got = _measure(raw, chk["units"])
-    if got is None:
-        return "unknown", "number_unreadable", f"“{key}”不可读或单位不在允许范围。", []
+    hits = _fields(ctx, key)
+    parsed = [(f, _measure(f.value, chk["units"])) for f in hits]
+    valid = [(f, v) for f, v in parsed if v is not None]
+    if not valid:
+        return "unknown", "number_unreadable", f"“{key}”不可读或单位不在允许范围。", _ev_many(hits, label=key)
     target = chk["target"]
     if target.get("kind") == "metadata":
         want = ctx.meta.get(target["key"])
         if isinstance(want, bool) or want is None:
-            return "unknown", "target_unknown", f"任务未给出 {target['key']}。", []
+            return "unknown", "target_unknown", f"任务未给出 {target['key']}。", _ev_many([f for f, _ in valid], label=key)
         want = float(want) * target.get("scale", 1)
     else:
         want = float(target["value"])
     op = chk.get("op", "eq")
     tol = chk.get("tolerance", 0)
-    ok = {
-        "eq": abs(got - want) <= tol,
-        "le": got <= want,
-        "ge": got >= want,
-        "lt": got < want,
-        "gt": got > want,
-    }[op]
-    if not ok:
-        return "fail", chk.get("code", "number_mismatch"), f"“{key}”={raw!r} 不满足 {op} {want:g}。", []
-    return PASS, "", "", _ev(key, f"{key}={raw}", ctx.percept)
+    bad: list[ExtractedField] = []
+    good: list[ExtractedField] = []
+    for f, got in valid:
+        ok = {
+            "eq": abs(got - want) <= tol,
+            "le": got <= want,
+            "ge": got >= want,
+            "lt": got < want,
+            "gt": got > want,
+        }[op]
+        (good if ok else bad).append(f)
+    if bad:
+        ev = _dedup_ev(_ev_many(bad, label=key, suffix=f"（不满足 {op} {want:g}）")
+                       + _ev_many(good, label=key, suffix="（对照）"))
+        return "fail", chk.get("code", "number_mismatch"), f"“{key}”={bad[0].value!r} 不满足 {op} {want:g}。", ev
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 def t_percent_sum(ctx: Ctx, chk: dict):
     fields = chk["fields"]
-    values = []
+    picked: list[ExtractedField] = []
+    values: list[float] = []
     for key in fields:
-        raw = _value(ctx, key)
-        v = _measure(raw, {"%": 1, "％": 1})
-        if v is None:
-            return "unknown", "percent_unreadable", f"“{key}”不可读，不能当作 0。", []
-        if not (0 <= v <= 100):
-            return "fail", "percent_out_of_range", f"“{key}”={raw!r} 不在 0~100。", []
-        values.append(v)
+        hits = _fields(ctx, key)
+        parsed = [(f, _measure(f.value, {"%": 1, "％": 1})) for f in hits]
+        valid = [(f, v) for f, v in parsed if v is not None]
+        if not valid:
+            return "unknown", "percent_unreadable", f"“{key}”不可读，不能当作 0。", _ev_many(picked)
+        bad = [f for f, v in valid if not (0 <= v <= 100)]
+        if bad:
+            good = [f for f, v in valid if 0 <= v <= 100]
+            ev = _dedup_ev(_ev_many(bad, label=key, suffix="（不在 0~100）")
+                           + _ev_many(good, label=key, suffix="（对照）"))
+            return "fail", "percent_out_of_range", f"“{key}”={bad[0].value!r} 不在 0~100。", ev
+        picked.append(valid[0][0])
+        values.append(valid[0][1])
+    ev = _ev_many(picked)
     if abs(sum(values) - 100) > 1e-9:
-        return "fail", "percent_sum", f"三项合计 {sum(values):g}%，不等于 100%。", []
-    return PASS, "", "", []
+        return "fail", "percent_sum", f"三项合计 {sum(values):g}%，不等于 100%。", ev
+    return PASS, "", "", ev
 
 
 # ---------------------------------------------------------------- 集合/表格类
@@ -643,78 +847,109 @@ def _items(text):
 
 
 def t_set_equals(ctx: Ctx, chk: dict):
-    raw = _value(ctx, chk["field"])
-    if raw is None:
-        return "unknown", "list_unreadable", f"“{chk['field']}”不可读。", []
+    key = chk["field"]
+    hits = _fields(ctx, key)
+    if not hits:
+        return "unknown", "list_unreadable", f"“{key}”不可读。", []
     if chk.get("complete_key") and ctx.percept.visual.get(chk["complete_key"]) is False:
-        return "unknown", "list_incomplete", "列表不完整可见，无法确认集合。", []
+        return "unknown", "list_incomplete", "列表不完整可见，无法确认集合。", _ev_many(hits, label=key)
     want = [str(x) for x in (ctx.meta.get(chk["target"]) or [])]
     if not want:
-        return "unknown", "target_unknown", "任务未给出比对清单。", []
-    got = _items(raw)
-    got_keys = {model_key(x) for x in got}
+        return "unknown", "target_unknown", "任务未给出比对清单。", _ev_many(hits, label=key)
     want_keys = {model_key(x) for x in want}
-    if got_keys != want_keys:
+    bad: list[tuple[ExtractedField, list[str], list[str]]] = []
+    good: list[ExtractedField] = []
+    for f in hits:
+        got_keys = {model_key(x) for x in _items(f.value)}
+        if got_keys != want_keys:
+            bad.append((f, sorted(want_keys - got_keys), sorted(got_keys - want_keys)))
+        else:
+            good.append(f)
+    if bad:
+        ev: list[dict] = []
+        for f, missing, extra in bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（缺 {missing}，多 {extra}）"))
+        ev.extend(_ev_many(good, label=key, suffix="（对照）"))
+        _, missing, extra = bad[0]
         return ("fail", chk.get("code", "set_mismatch"),
-                f"集合不一致：缺 {sorted(want_keys - got_keys)}，多 {sorted(got_keys - want_keys)}。", [])
-    return PASS, "", "", _ev(chk["field"], f"{chk['field']}={raw}", ctx.percept)
+                f"集合不一致：缺 {missing}，多 {extra}。", _dedup_ev(ev))
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 def t_unique_serials(ctx: Ctx, chk: dict):
     key = chk.get("field", "序列号")
-    serials = [f for f in ctx.percept.by_key(key) if f.readable and f.value]
+    serials = _fields(ctx, key)
     declared = ctx.meta.get("declared_quantity")
     unreadable = [f for f in ctx.percept.by_key(key) if not f.readable]
     if unreadable:
-        return "unknown", "serial_unreadable", "存在无法辨认的序列号。", []
+        return "unknown", "serial_unreadable", "存在无法辨认的序列号。", _ev_many(serials, label=key)
     if declared is None:
-        return "unknown", "quantity_unknown", "未申报件数。", []
+        return "unknown", "quantity_unknown", "未申报件数。", _ev_many(serials, label=key)
     if len(serials) < int(declared):
-        return "fail", "serial_missing", f"申报 {declared} 件，仅读到 {len(serials)} 个序列号。", []
-    values = [nfkc(f.value) for f in serials]
-    if len(set(values)) != len(values):
-        return "fail", "serial_duplicate", "存在重复序列号。", []
-    return PASS, "", "", []
+        return "fail", "serial_missing", f"申报 {declared} 件，仅读到 {len(serials)} 个序列号。", _ev_many(serials, label=key)
+    counts: dict[str, int] = {}
+    for f in serials:
+        v = nfkc(f.value)
+        counts[v] = counts.get(v, 0) + 1
+    dups = [f for f in serials if counts[nfkc(f.value)] > 1]
+    if dups:
+        others = [f for f in serials if counts[nfkc(f.value)] == 1]
+        ev = _dedup_ev(_ev_many(dups, label=key, suffix="（重复）")
+                       + _ev_many(others, label=key, suffix="（对照）"))
+        return "fail", "serial_duplicate", "存在重复序列号。", ev
+    return PASS, "", "", _ev_many(serials, label=key)
 
 
 def t_three_way(ctx: Ctx, chk: dict):
     keys = chk["fields"]
     declared = ctx.meta.get(chk.get("declared_key", "declared_material_number"))
-    vals = {}
+    by_key: dict[str, list[ExtractedField]] = {}
+    all_fields: list[ExtractedField] = []
     for key in keys:
-        v = _value(ctx, key)
-        if v is None:
-            return "unknown", "number_unreadable", f"“{key}”不可读。", []
-        vals[key] = nfkc(v)
+        hits = _fields(ctx, key)
+        if not hits:
+            return "unknown", "number_unreadable", f"“{key}”不可读。", _ev_many(all_fields)
+        by_key[key] = hits
+        all_fields.extend(hits)
     if declared is None:
-        return "unknown", "declared_unknown", "任务未申报材料编号。", []
-    all_vals = list(vals.values()) + [nfkc(declared)]
-    if len(set(all_vals)) != 1:
-        return "fail", chk.get("code", "number_mismatch"), f"三方编号不一致：{vals}，申报={declared}。", []
-    return PASS, "", "", []
+        return "unknown", "declared_unknown", "任务未申报材料编号。", _ev_many(all_fields)
+    want = nfkc(declared)
+    bad = [f for f in all_fields if nfkc(f.value) != want]
+    good = [f for f in all_fields if nfkc(f.value) == want]
+    if bad:
+        vals = {k: by_key[k][0].value for k in keys}
+        ev = _dedup_ev(_ev_many(bad, suffix=f"（与申报 {declared} 不一致）")
+                       + _ev_many(good, suffix="（对照）"))
+        return "fail", chk.get("code", "number_mismatch"), f"三方编号不一致：{vals}，申报={declared}。", ev
+    return PASS, "", "", _ev_many(all_fields)
 
 
 def t_version_match(ctx: Ctx, chk: dict):
     want = ctx.meta.get("required_document_version")
-    got = _value(ctx, chk.get("field", "版本"))
+    key = chk.get("field", "版本")
+    hits = _fields(ctx, key)
     if want is None:
-        return "unknown", "version_unknown", "任务未指定文件版本。", []
-    if got is None:
+        return "unknown", "version_unknown", "任务未指定文件版本。", _ev_many(hits, label=key)
+    if not hits:
         return "unknown", "version_unreadable", "文件版本不可读。", []
-    if nfkc(got) != nfkc(str(want)):
-        return "fail", chk.get("code", "version_mismatch"), f"版本 {got!r} 与指定版本 {want!r} 不一致。", []
-    return PASS, "", "", []
+    bad = [f for f in hits if nfkc(f.value) != nfkc(str(want))]
+    good = [f for f in hits if nfkc(f.value) == nfkc(str(want))]
+    if bad:
+        ev = _dedup_ev(_ev_many(bad, label=key, suffix=f"（要求 {want}）")
+                       + _ev_many(good, label=key, suffix="（对照）"))
+        return "fail", chk.get("code", "version_mismatch"), f"版本 {bad[0].value!r} 与指定版本 {want!r} 不一致。", ev
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 def t_cut_crossing(ctx: Ctx, chk: dict):
     lines = ctx.meta.get("opening_cut_lines") or []
     if not lines:
         return "unknown", "cut_unknown", "任务未给出开封切线。", []
-    fields = [f for k in chk["fields"] for f in ctx.percept.by_key(k)]
+    fields = [f for k in chk["fields"] for f in _fields(ctx, k)]
     if not fields:
         return "unknown", "field_unreadable", "型号/材料编号不可读，无法判断切线。", []
     if any(f.bbox is None for f in fields):
-        return "unknown", "bbox_missing", "缺少字段区域坐标，无法判断切线是否穿过。", []
+        return "unknown", "bbox_missing", "缺少字段区域坐标，无法判断切线是否穿过。", _ev_many(fields)
 
     def cross(seg, box):
         (x1, y1), (x2, y2) = seg
@@ -726,94 +961,164 @@ def t_cut_crossing(ctx: Ctx, chk: dict):
                 return True
         return False
 
+    crossed: list[ExtractedField] = []
     for line in lines:
         pts = line.get("points") or []
         if len(pts) != 2:
             continue
         for f in fields:
             if f.material_id == line.get("material_id") and cross(pts, f.bbox):
-                return "fail", "cut_through_label", f"开封切线穿过了“{f.key}”字段。", []
-    return PASS, "", "", []
+                crossed.append(f)
+    if crossed:
+        others = [f for f in fields if f not in crossed]
+        ev = _dedup_ev(_ev_many(crossed, suffix="（被开封切线穿过）")
+                       + _ev_many(others, suffix="（对照）"))
+        return "fail", "cut_through_label", f"开封切线穿过了“{crossed[0].key}”字段。", ev
+    return PASS, "", "", _ev_many(fields)
 
 
 def t_cert_conflict(ctx: Ctx, chk: dict):
-    groups: dict[str, list[dict]] = {}
-    for mid in {f.material_id for f in ctx.percept.fields}:
-        fields = {f.key: f.value for f in ctx.percept.fields
+    order = {m["material_id"]: idx for idx, m in enumerate(ctx.task.get("materials") or [])}
+    mids = sorted({f.material_id for f in ctx.percept.fields},
+                  key=lambda mid: (order.get(mid, len(order)), mid))
+    groups: dict[str, list[dict[str, ExtractedField]]] = {}
+    for mid in mids:
+        fields = {f.key: f for f in ctx.percept.fields
                   if f.material_id == mid and f.readable and f.value}
         if "材料编号" in fields:
-            groups.setdefault(nfkc(fields["材料编号"]), []).append(fields)
+            groups.setdefault(nfkc(fields["材料编号"].value), []).append(fields)
     for number, rows in groups.items():
-        names = {nfkc(r.get("联系方名称", "")) for r in rows}
+        names = {nfkc(r["联系方名称"].value) if "联系方名称" in r else "" for r in rows}
         if len(rows) > 1 and len(names) > 1:
+            ev: list[dict] = []
+            for r in rows:
+                ev.extend(_ev_field(r.get("材料编号"), f"材料编号={r['材料编号'].value}"))
+                if "联系方名称" in r:
+                    ev.extend(_ev_field(r["联系方名称"], f"联系方名称={r['联系方名称'].value}"))
             return ("conflict", "same_number_conflict",
-                    f"同一材料编号 {number} 下出现不同联系方名称：{sorted(names)}。", [])
-    return PASS, "", "", []
+                    f"同一材料编号 {number} 下出现不同联系方名称：{sorted(names)}。", _dedup_ev(ev))
+    ev = []
+    for rows in groups.values():
+        for r in rows:
+            ev.extend(_ev_field(r.get("材料编号"), f"材料编号={r['材料编号'].value}"))
+            if "联系方名称" in r:
+                ev.extend(_ev_field(r["联系方名称"], f"联系方名称={r['联系方名称'].value}"))
+    return PASS, "", "", _dedup_ev(ev)
 
 
 def t_scheme(ctx: Ctx, chk: dict):
-    number = _value(ctx, chk.get("field", "材料编号"))
-    if number is None:
+    key = chk.get("field", "材料编号")
+    hits = _fields(ctx, key)
+    if not hits:
         return "unknown", "number_unreadable", "材料编号不可读。", []
     on_pkg = ctx.percept.visual.get("tag_on_outer_package")
     connected = ctx.percept.visual.get("label_connected")
+    ev = _ev_many(hits, label=key)
     if on_pkg is True:
-        return PASS, "", "", []
+        return PASS, "", "", ev
     if on_pkg is False and connected is True:
-        return PASS, "", "", []
-    return "unknown", "scheme_unclear", "既不能确认位于包装上，也不能确认附签连接关系。", []
+        return PASS, "", "", ev
+    return "unknown", "scheme_unclear", "既不能确认位于包装上，也不能确认附签连接关系。", ev
 
 
 def t_model_coverage(ctx: Ctx, chk: dict):
-    raw = _value(ctx, chk.get("field", "覆盖型号"))
+    key = chk.get("field", "覆盖型号")
+    hits = _fields(ctx, key)
     declared = ctx.meta.get("declared_model")
-    if raw is None:
+    if not hits:
         return "unknown", "coverage_unreadable", "覆盖型号不可读。", []
     if not declared:
-        return "unknown", "declared_unknown", "未申报型号。", []
-    text = nfkc(raw)
-    if "*" in text or "全部型号" in text or "系列" in text:
-        return "fail", "wildcard_coverage", f"覆盖型号使用通配或系列名：{raw!r}。", []
-    if model_key(declared) not in {model_key(x) for x in _items(raw)}:
-        return "fail", "coverage_missing", f"覆盖型号 {raw!r} 未包含申报型号 {declared}。", []
-    return PASS, "", "", []
+        return "unknown", "declared_unknown", "未申报型号。", _ev_many(hits, label=key)
+    bad: list[tuple[ExtractedField, str, str]] = []
+    good: list[ExtractedField] = []
+    for f in hits:
+        text = nfkc(f.value)
+        if "*" in text or "全部型号" in text or "系列" in text:
+            bad.append((f, "wildcard_coverage", f"覆盖型号使用通配或系列名：{f.value!r}。"))
+        elif model_key(declared) not in {model_key(x) for x in _items(f.value)}:
+            bad.append((f, "coverage_missing", f"覆盖型号 {f.value!r} 未包含申报型号 {declared}。"))
+        else:
+            good.append(f)
+    if bad:
+        ev: list[dict] = []
+        for f, _, msg in bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（{msg}）"))
+        ev.extend(_ev_many(good, label=key, suffix="（对照）"))
+        return "fail", bad[0][1], bad[0][2], _dedup_ev(ev)
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 def t_spec_match(ctx: Ctx, chk: dict):
-    table, pkg = _value(ctx, chk.get("table", "规格表")), _value(ctx, chk.get("field", "包装规格"))
+    t_key, p_key = chk.get("table", "规格表"), chk.get("field", "包装规格")
+    t_hits, p_hits = _fields(ctx, t_key), _fields(ctx, p_key)
     declared = ctx.meta.get("declared_model")
-    if not all([table, pkg, declared]):
-        return "unknown", "spec_unreadable", "规格表或包装规格不可读。", []
-    try:
-        rows = json.loads(table)
-        row = next(r for r in rows if model_key(str(r.get("model", ""))) == model_key(declared))
-    except Exception:  # noqa: BLE001
-        return "unknown", "spec_table_unreadable", "规格表无法定位申报型号。", []
-    if nfkc(str(row.get("spec", ""))) != nfkc(pkg):
-        return "fail", "spec_mismatch", f"申报型号对应规格 {row.get('spec')!r} 与包装规格 {pkg!r} 不一致。", []
-    return PASS, "", "", []
+    if not t_hits or not p_hits or not declared:
+        return "unknown", "spec_unreadable", "规格表或包装规格不可读。", _dedup_ev(_ev_many(t_hits, label=t_key) + _ev_many(p_hits, label=p_key))
+    matched_rows: list[tuple[ExtractedField, dict]] = []
+    for ft in t_hits:
+        try:
+            rows = json.loads(ft.value)
+            row = next(r for r in rows if model_key(str(r.get("model", ""))) == model_key(declared))
+            matched_rows.append((ft, row))
+        except Exception:  # noqa: BLE001
+            continue
+    if not matched_rows:
+        return "unknown", "spec_table_unreadable", "规格表无法定位申报型号。", _ev_many(t_hits, label=t_key)
+    for ft, row in matched_rows:
+        want_spec = str(row.get("spec", ""))
+        for fp in p_hits:
+            if nfkc(want_spec) != nfkc(fp.value):
+                ev = _dedup_ev(_ev_field(fp, f"{p_key}={fp.value}")
+                               + _ev_field(ft, f"{t_key}({declared})={want_spec}"))
+                return "fail", "spec_mismatch", f"申报型号对应规格 {row.get('spec')!r} 与包装规格 {fp.value!r} 不一致。", ev
+    return PASS, "", "", _dedup_ev(_ev_many([ft for ft, _ in matched_rows], label=t_key)
+                                   + _ev_many(p_hits, label=p_key))
 
 
 def t_anchor_match(ctx: Ctx, chk: dict):
     pairs = chk["pairs"]
+    all_ev: list[dict] = []
     for a, b in pairs:
-        va, vb = _value(ctx, a), _value(ctx, b)
-        if va is None or vb is None:
-            return "unknown", "anchor_unreadable", f"“{a}/{b}”不可读，锚点无法核对。", []
-        if nfkc(va) != nfkc(vb):
-            return "fail", "anchor_mismatch", f"包装 {a}={va!r} 与证明附图 {b}={vb!r} 不一致。", []
-    return PASS, "", "", []
+        a_hits, b_hits = _fields(ctx, a), _fields(ctx, b)
+        if not a_hits or not b_hits:
+            return "unknown", "anchor_unreadable", f"“{a}/{b}”不可读，锚点无法核对。", _dedup_ev(all_ev)
+        for fa in a_hits:
+            for fb in b_hits:
+                if nfkc(fa.value) != nfkc(fb.value):
+                    ev = _dedup_ev(_ev_field(fa, f"{a}={fa.value}")
+                                   + _ev_field(fb, f"{b}={fb.value}"))
+                    return "fail", "anchor_mismatch", f"包装 {a}={fa.value!r} 与证明附图 {b}={fb.value!r} 不一致。", ev
+        all_ev.extend(_ev_many(a_hits, label=a))
+        all_ev.extend(_ev_many(b_hits, label=b))
+    return PASS, "", "", _dedup_ev(all_ev)
 
 
 def t_batch_range(ctx: Ctx, chk: dict):
-    batch = _measure(_value(ctx, chk.get("field", "批次号")), {"": 1})
-    lo = _measure(_value(ctx, chk.get("low", "区间下限")), {"": 1})
-    hi = _measure(_value(ctx, chk.get("high", "区间上限")), {"": 1})
-    if batch is None or lo is None or hi is None:
+    b_key = chk.get("field", "批次号")
+    lo_key, hi_key = chk.get("low", "区间下限"), chk.get("high", "区间上限")
+    b_hits = [(f, _measure(f.value, {"": 1})) for f in _fields(ctx, b_key)]
+    lo_hits = [(f, _measure(f.value, {"": 1})) for f in _fields(ctx, lo_key)]
+    hi_hits = [(f, _measure(f.value, {"": 1})) for f in _fields(ctx, hi_key)]
+    b_valid = [(f, v) for f, v in b_hits if v is not None]
+    lo_valid = [(f, v) for f, v in lo_hits if v is not None]
+    hi_valid = [(f, v) for f, v in hi_hits if v is not None]
+    if not b_valid or not lo_valid or not hi_valid:
         return "unknown", "range_unreadable", "批次号或区间不可读。", []
-    if not (lo <= batch <= hi):
-        return "fail", chk.get("code", "batch_out_of_range"), f"批次号 {batch:g} 不在 [{lo:g}, {hi:g}] 内。", []
-    return PASS, "", "", []
+    flo, lo = lo_valid[0]
+    fhi, hi = hi_valid[0]
+    bad = [(f, v) for f, v in b_valid if not (lo <= v <= hi)]
+    good = [f for f, v in b_valid if lo <= v <= hi]
+    if bad:
+        ev = _dedup_ev(
+            _ev_many([f for f, _ in bad], label=b_key, suffix=f"（不在 [{lo:g}, {hi:g}]）")
+            + _ev_field(flo, f"{lo_key}={flo.value}")
+            + _ev_field(fhi, f"{hi_key}={fhi.value}")
+            + _ev_many(good, label=b_key, suffix="（对照）")
+        )
+        return "fail", chk.get("code", "batch_out_of_range"), f"批次号 {bad[0][1]:g} 不在 [{lo:g}, {hi:g}] 内。", ev
+    return PASS, "", "", _dedup_ev(_ev_many(good, label=b_key)
+                                   + _ev_field(flo, f"{lo_key}={flo.value}")
+                                   + _ev_field(fhi, f"{hi_key}={fhi.value}"))
 
 
 def _valid_bbox(value):
@@ -914,56 +1219,80 @@ def t_visual_value(ctx: Ctx, chk: dict):
 
 def t_numeric_pair(ctx: Ctx, chk: dict):
     a_key, b_key = chk["fields"]
-    a = _measure(_value(ctx, a_key), chk["units"])
-    b = _measure(_value(ctx, b_key), chk["units"])
-    if a is None or b is None:
+    a_hits = [(f, _measure(f.value, chk["units"])) for f in _fields(ctx, a_key)]
+    b_hits = [(f, _measure(f.value, chk["units"])) for f in _fields(ctx, b_key)]
+    a_valid = [(f, v) for f, v in a_hits if v is not None]
+    b_valid = [(f, v) for f, v in b_hits if v is not None]
+    if not a_valid or not b_valid:
         return "unknown", "number_unreadable", f"“{a_key}/{b_key}”不可读。", []
-    if a <= 0 or b <= 0:
-        return "fail", chk.get("code", "non_positive"), "两个数值都必须大于零。", []
     op = chk.get("op", "le")
-    ok = a <= b if op == "le" else a >= b
-    if not ok:
-        return "fail", chk.get("code", "pair_order"), f"{a_key}={a:g} 不满足 {op} {b_key}={b:g}。", []
-    return PASS, "", "", []
+    for fa, a in a_valid:
+        for fb, b in b_valid:
+            ev = _dedup_ev(_ev_field(fa, f"{a_key}={fa.value}")
+                           + _ev_field(fb, f"{b_key}={fb.value}"))
+            if a <= 0 or b <= 0:
+                return "fail", chk.get("code", "non_positive"), "两个数值都必须大于零。", ev
+            ok = a <= b if op == "le" else a >= b
+            if not ok:
+                return "fail", chk.get("code", "pair_order"), f"{a_key}={a:g} 不满足 {op} {b_key}={b:g}。", ev
+    return PASS, "", "", _dedup_ev(_ev_many([f for f, _ in a_valid], label=a_key)
+                                   + _ev_many([f for f, _ in b_valid], label=b_key))
 
 
 def t_range_contains(ctx: Ctx, chk: dict):
-    raw = _value(ctx, chk["field"])
+    key = chk["field"]
+    hits = _fields(ctx, key)
     want = ctx.meta.get(chk["target"])
-    if raw is None:
-        return "unknown", "range_unreadable", f"“{chk['field']}”不可读。", []
+    if not hits:
+        return "unknown", "range_unreadable", f"“{key}”不可读。", []
     if want is None:
-        return "unknown", "target_unknown", "任务未给出申报值。", []
-    m = re.match(r"^\s*([0-9.]+)\s*([a-z\u4e00-\u9fff]*)\s*[~\-—至到]\s*([0-9.]+)\s*([a-z\u4e00-\u9fff]*)",
-                 nfkc(raw).lower().replace(" ", ""))
-    if not m:
-        return "unknown", "range_unreadable", f"区间 {raw!r} 无法解析。", []
+        return "unknown", "target_unknown", "任务未给出申报值。", _ev_many(hits, label=key)
     units = chk["units"]
-    lo = _measure(m.group(1) + (m.group(2) or m.group(4)), units)
-    hi = _measure(m.group(3) + (m.group(4) or m.group(2)), units)
-    if lo is None or hi is None:
-        return "unknown", "unit_unknown", f"区间单位不在允许范围：{raw!r}。", []
     v = float(want) * chk.get("target_scale", 1)
-    if not (lo <= v <= hi):
-        return "fail", chk.get("code", "range_mismatch"), f"申报值 {v:g} 不在区间 [{lo:g}, {hi:g}] 内。", []
-    return PASS, "", "", []
+    parsed: list[tuple[ExtractedField, float, float]] = []
+    for f in hits:
+        m = re.match(r"^\s*([0-9.]+)\s*([a-z\u4e00-\u9fff]*)\s*[~\-—至到]\s*([0-9.]+)\s*([a-z\u4e00-\u9fff]*)",
+                     nfkc(f.value).lower().replace(" ", ""))
+        if not m:
+            continue
+        lo = _measure(m.group(1) + (m.group(2) or m.group(4)), units)
+        hi = _measure(m.group(3) + (m.group(4) or m.group(2)), units)
+        if lo is not None and hi is not None:
+            parsed.append((f, lo, hi))
+    if not parsed:
+        return "unknown", "range_unreadable", f"区间 {hits[0].value!r} 无法解析或单位不在允许范围。", _ev_many(hits, label=key)
+    bad = [(f, lo, hi) for f, lo, hi in parsed if not (lo <= v <= hi)]
+    good = [f for f, lo, hi in parsed if lo <= v <= hi]
+    if bad:
+        ev: list[dict] = []
+        for f, lo, hi in bad:
+            ev.extend(_ev_field(f, f"{key}={f.value}（申报值 {v:g} 不在 [{lo:g}, {hi:g}]）"))
+        ev.extend(_ev_many(good, label=key, suffix="（对照）"))
+        _, lo, hi = bad[0]
+        return "fail", chk.get("code", "range_mismatch"), f"申报值 {v:g} 不在区间 [{lo:g}, {hi:g}] 内。", _dedup_ev(ev)
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 def t_version_prefix(ctx: Ctx, chk: dict):
-    value = _value(ctx, chk.get("field", "型号"))
-    if value is None:
+    key = chk.get("field", "型号")
+    hits = _fields(ctx, key)
+    if not hits:
         return "unknown", "model_unreadable", "型号不可读。", []
     prod = ctx.meta.get("production_date") or _value(ctx, chk.get("date_field", "生产日期"))
     if not prod:
-        return "unknown", "production_unknown", "生产日期未知，无法确定型号前缀。", []
+        return "unknown", "production_unknown", "生产日期未知，无法确定型号前缀。", _ev_many(hits, label=key)
     d = parse_date(prod)
     if d is None:
-        return "unknown", "date_unreadable", "生产日期不可读。", []
+        return "unknown", "date_unreadable", "生产日期不可读。", _ev_many(hits, label=key)
     cutoff = parse_date(chk.get("cutoff", "2026-01-01"))
     want = chk.get("before", "OLD-") if d < cutoff else chk.get("after", "NEW-")
-    if not nfkc(value).startswith(want):
-        return "fail", chk.get("code", "model_prefix"), f"生产日 {prod} 要求 {want} 前缀，实际 {value!r}。", []
-    return PASS, "", "", []
+    bad = [f for f in hits if not nfkc(f.value).startswith(want)]
+    good = [f for f in hits if nfkc(f.value).startswith(want)]
+    if bad:
+        ev = _dedup_ev(_ev_many(bad, label=key, suffix=f"（要求 {want} 前缀）")
+                       + _ev_many(good, label=key, suffix="（对照）"))
+        return "fail", chk.get("code", "model_prefix"), f"生产日 {prod} 要求 {want} 前缀，实际 {bad[0].value!r}。", ev
+    return PASS, "", "", _ev_many(good, label=key)
 
 
 def t_dot_color(ctx: Ctx, chk: dict):

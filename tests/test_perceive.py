@@ -174,5 +174,59 @@ class R021Perception(unittest.TestCase):
                                      "reject")
 
 
+class HttpRetry(unittest.TestCase):
+    @staticmethod
+    def _http_error(code: int, body: bytes = b"err", headers=None):
+        import io
+        import urllib.error
+        return urllib.error.HTTPError("https://example.invalid", code, "err", headers or {}, io.BytesIO(body))
+
+    @staticmethod
+    def _ok_resp(payload: dict):
+        import io
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        return _Resp(json.dumps(payload).encode("utf-8"))
+
+    def test_retries_on_429_5xx_and_timeout(self):
+        from audit.perceive.vlm import ModelError
+
+        p = VlmPerceiver("https://example.invalid", "k", "m", Path("."), http_retries=3, backoff=0)
+        effects = [
+            self._http_error(429, b"rate limit"),
+            self._http_error(503, b"service unavailable"),
+            TimeoutError("read timed out"),
+            self._ok_resp({"choices": [{"message": {"content": "{}"}}]}),
+        ]
+        with patch("urllib.request.urlopen", side_effect=effects) as mock_open:
+            res = p._post({"model": "m"})
+        self.assertEqual(mock_open.call_count, 4)
+        self.assertIn("choices", res)
+
+        # Exceeding retries raises ModelError with http_502 prefix
+        p2 = VlmPerceiver("https://example.invalid", "k", "m", Path("."), http_retries=2, backoff=0)
+        with patch("urllib.request.urlopen", side_effect=[self._http_error(502)] * 3) as mock_open2:
+            with self.assertRaises(ModelError) as ctx:
+                p2._post({"model": "m"})
+        self.assertEqual(mock_open2.call_count, 3)
+        self.assertIn("http_502", str(ctx.exception))
+
+    def test_auth_error_401_does_not_retry(self):
+        from audit.perceive.vlm import ModelError
+
+        p = VlmPerceiver("https://example.invalid", "k", "m", Path("."), http_retries=3, backoff=0)
+        with patch("urllib.request.urlopen", side_effect=self._http_error(401, b"unauthorized")) as mock_open:
+            with self.assertRaises(ModelError) as ctx:
+                p._post({"model": "m"})
+        self.assertEqual(mock_open.call_count, 1)
+        self.assertIn("http_401", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
