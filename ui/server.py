@@ -764,6 +764,33 @@ class Handler(BaseHTTPRequestHandler):
                                    "built": sum(1 for i in items if i["built"]),
                                    "stale": sum(1 for i in items if i["stale"]),
                                    "source": str(rules_path) if rules_path.exists() else str(adir / "engine" / "rules")})
+            if path == "/api/rule":
+                rule_id = (qs.get("id") or [""])[0]
+                version = (qs.get("version") or [""])[0]
+                if not rule_id.isalnum() or not version.replace(".", "").isdigit():
+                    return self._json({"error": "invalid_rule_key"}, 400)
+                key = f"{rule_id}@{version}"
+                _, adir = active_version()
+                rules_path = _resolved_rules_path()
+                source = []
+                if rules_path.exists():
+                    for line in rules_path.read_text(encoding="utf-8-sig").splitlines():
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(row, dict) and f"{row.get('rule_id')}@{row.get('version')}" == key:
+                            source.append(row)
+                artifact_path = adir / "engine" / "rules" / f"{key}.json"
+                artifact = (json.loads(artifact_path.read_text(encoding="utf-8"))
+                            if artifact_path.exists() else {})
+                row = source[0] if source else artifact
+                if not row:
+                    return self._json({"error": "rule_not_found"}, 404)
+                return self._json({"rule_id": rule_id, "version": version,
+                                   "title": row.get("title", ""), "rule_text": row.get("rule_text", ""),
+                                   "source": "导入规则原文" if source else "当前活动产物中的原文",
+                                   "artifact_version": artifact.get("artifact_version")})
             if path == "/api/units":
                 requested_run = (qs.get("run") or [None])[0]
                 run = stored_run(requested_run)

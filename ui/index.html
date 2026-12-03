@@ -723,13 +723,14 @@
                 <th>产物状态</th>
                 <th>artifact_version</th>
                 <th>SHA-256</th>
-                <th style="width:96px">操作</th>
+                <th style="width:190px">操作</th>
               </tr>
             </thead>
             <tbody id="ruleRows"></tbody>
           </table>
         </div>
       </div>
+      <div id="ruleTextPanel" class="card" style="display:none"></div>
     </section>
 
     <!-- ==================== 2. 构建状态 ==================== -->
@@ -1094,8 +1095,23 @@ function renderRules() {
       <td>${r.stale ? `<span class="tag ambiguous">${r.stale_reason === 'rule_source_changed' ? '规则原文已变' : '策略代码已变'}·需重建</span>` : r.built ? '<span class="tag pass">已构建</span>' : '<span class="tag">未构建</span>'}</td>
       <td class="mono muted">${esc(r.artifact_version || '—')}</td>
       <td class="mono muted">${esc(r.sha256 || '—')}</td>
-      <td><button class="act ghost sm" onclick="buildOne('${esc(r.rule_id)}','${esc(r.version)}')">构建</button></td>
+      <td><div class="row" style="flex-wrap:nowrap"><button class="act ghost sm" onclick="showRuleText('${esc(r.rule_id)}','${esc(r.version)}')">查看原文</button><button class="act ghost sm" onclick="buildOne('${esc(r.rule_id)}','${esc(r.version)}')">构建</button></div></td>
     </tr>`).join('') || '<tr><td colspan="7" class="empty">无匹配规则</td></tr>';
+}
+
+async function showRuleText(ruleId, version) {
+  const panel = $('#ruleTextPanel');
+  panel.style.display = 'block';
+  panel.innerHTML = '<p class="muted">正在读取规则原文…</p>';
+  const r = await api('/api/rule?id=' + encodeURIComponent(ruleId) + '&version=' + encodeURIComponent(version));
+  if (r.error) {
+    panel.innerHTML = `<p>读取失败：${esc(r.error)}</p>`;
+  } else {
+    panel.innerHTML = `<div class="row"><h3 style="margin:0">${esc(r.rule_id)} ${esc(r.version)} · ${esc(r.title)}</h3><span class="spacer"></span><button class="act ghost sm" onclick="$('#ruleTextPanel').style.display='none'">收起</button></div>
+      <p class="muted">${esc(r.source)} · 当前活动产物 ${esc(r.artifact_version || '尚未构建')}</p>
+      <div class="rule-quote-box" style="white-space:pre-wrap">${esc(r.rule_text || '无原文')}</div>`;
+  }
+  panel.scrollIntoView({behavior:'smooth', block:'nearest'});
 }
 
 /* ---- 2. Build & Jobs ---- */
