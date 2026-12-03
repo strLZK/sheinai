@@ -34,6 +34,13 @@ class IterateDecisions(unittest.TestCase):
         self.assertIn("90", reason)
         self.assertIsNone(patch)
 
+    def test_version_and_old_value_are_not_target(self):
+        for proposal in ("3.0 版包装阈值应为 100 mm", "将包装阈值从 110 mm 修正为 100 mm"):
+            with self.subTest(proposal=proposal):
+                decision, _, patch, _ = _judge({"teacher_proposal": proposal}, ARTIFACT, {})
+                self.assertEqual(decision, "accept")
+                self.assertEqual(patch, {"param": "small_package_threshold_mm", "value": 100})
+
     def test_no_change_when_threshold_already_matches(self):
         artifact = {"rule_text": "包装最长边不小于 100 毫米。",
                     "policy": {"params": {"small_package_threshold_mm": 100}}}
@@ -49,7 +56,7 @@ class IterateDecisions(unittest.TestCase):
     def test_no_change_when_rule_has_no_such_check(self):
         artifact = {"rule_text": "包装主视图完整性。", "policy": {"params": {}, "checks": []}}
         decision, _, _, code = _judge({"teacher_proposal": "记得检查页码。"}, artifact, {})
-        self.assertEqual((decision, code), ("no_change", "advisory_only"))
+        self.assertEqual((decision, code), ("defer", "unverifiable_proposal"))
 
     def test_defer_when_proposal_not_locatable(self):
         decision, _, _, code = _judge({"teacher_proposal": "建议加一点日志方便排查。"}, ARTIFACT, {})

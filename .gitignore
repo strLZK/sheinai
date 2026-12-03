@@ -15,6 +15,7 @@ perturb/data/
 perturb/out/
 tmp/
 ui/runs/
+ui/jobs/
 ui/versions/
 ui/state.json
 ui/report-*.json

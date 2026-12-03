@@ -19,6 +19,43 @@ from audit.perceive.vlm import VlmPerceiver  # noqa: E402
 
 
 class TargetRouting(unittest.TestCase):
+    def test_whole_line_preserves_source_spacing_and_bbox(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            task = {"audit_unit_id": "u1", "rule_id": "R013", "rule_version": "3.0",
+                    "materials": [{"material_id": "m1", "page_index": 1}]}
+            target = {"annotation_id": "a1", "audit_unit_id": "u1",
+                      "material_id": "m1", "page_index": 1,
+                      "target": "提取材料编号完整文本行，包含字段名"}
+            (root / "tasks.jsonl").write_text(json.dumps(task) + "\n", encoding="utf-8")
+            (root / "targets.jsonl").write_text(json.dumps(target, ensure_ascii=False) + "\n",
+                                                encoding="utf-8")
+
+            class FakePerceiver:
+                call_log = []
+
+                def read(self, _task, _policy):
+                    return Perception(fields=[ExtractedField("m1", 1, "材料编号", "QLAB-123456",
+                                                             bbox=(0.2, 0.2, 0.4, 0.3))])
+
+                def annotation_target(self, _task, _target):
+                    return {"status": "value", "value": "材料编号:  QLAB-123456",
+                            "bbox": [0.1, 0.2, 0.4, 0.3]}
+
+            manifest = {"R013@3.0": {"artifact": {"policy": {
+                "rule_id": "R013", "version": "3.0", "extract": {"fields": ["材料编号"]}}}}}
+            with patch("audit.commands.infer.load_manifest", return_value=manifest), \
+                 patch("audit.commands.annotate.decide_outcome",
+                       return_value=SimpleNamespace(label="pass")), \
+                 patch("audit.commands.annotate.annotation_errors", return_value=[]):
+                result = annotate(root / "tasks.jsonl", root / "targets.jsonl", root,
+                                  root / "out.jsonl", perceiver=FakePerceiver())
+            self.assertEqual(result["written"], 1)
+            output = json.loads((root / "out.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(output["value"], "材料编号:  QLAB-123456")
+            self.assertEqual(output["bbox"], [0.1, 0.2, 0.4, 0.3])
+            self.assertEqual(output["label"], "pass")
+
     def test_does_not_pick_an_unrelated_first_field_or_duplicate(self):
         target = {"material_id": "m1", "page_index": 1, "target": "提取材料编号完整文本行"}
         policy = {"extract": {"fields": ["型号", "材料编号"]}}

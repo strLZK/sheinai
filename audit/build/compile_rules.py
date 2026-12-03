@@ -21,6 +21,7 @@ from pathlib import Path
 
 from audit.protocol import ContractError
 from audit.build.citations import build_index
+from audit.build.governance import refresh_b001_records
 from audit.build.policies import policy_for
 from audit.version.artifacts import (
     content_version,
@@ -127,4 +128,5 @@ def build(rules_path: Path, config_path: Path, out: Path, force: bool = False,
         "entries": entries,
     }
     write_json(out / "artifact_manifest.json", manifest)
+    refresh_b001_records(out)
     return manifest

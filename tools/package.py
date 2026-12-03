@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-INCLUDE_DIRS = ["audit", "plugins", "ui", "eval", "vendor", "tests", "tools"]
+INCLUDE_DIRS = ["audit", "plugins", "ui", "eval", "vendor", "tests", "tools", "docs"]
 INCLUDE_FILES = [
     "app.py", "README.md", "requirements.txt", "model.config.json", ".env.example", ".gitignore",
 ]
@@ -45,6 +45,7 @@ def allowed(path: Path) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(ROOT / "提交包-能跑就行队.zip"))
+    ap.add_argument("--final", action="store_true", help="正式提交前检查预测、标注、轨迹与评估报告")
     args = ap.parse_args()
 
     files: list[Path] = []
@@ -61,6 +62,22 @@ def main() -> int:
         base = ROOT / folder
         if base.exists():
             files.extend(p for p in base.glob(pattern) if p.is_file() and allowed(p))
+
+    required = [ROOT / name for name in INCLUDE_FILES]
+    required += [ROOT / "build" / "artifact_manifest.json",
+                 ROOT / "提交报告" / "60条建设台账.csv",
+                 ROOT / "docs" / "governance" / "B001@3.0.json",
+                 ROOT / "docs" / "governance" / "B001@3.1.json"]
+    missing = [str(p.relative_to(ROOT)) for p in required if not p.is_file()]
+    if args.final:
+        final_files = ["out/pred-final.jsonl", "out/pred-final.jsonl.trace.jsonl",
+                       "out/ann.jsonl", "out/ann.jsonl.trace.jsonl"]
+        missing.extend(name for name in final_files if not (ROOT / name).is_file())
+        reports = ROOT / "eval" / "reports"
+        if not reports.exists() or not any(reports.glob("*.json")):
+            missing.append("eval/reports/*.json")
+    if missing:
+        raise SystemExit("打包失败，缺少必需文件：" + "、".join(missing))
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

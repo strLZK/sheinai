@@ -154,7 +154,9 @@ def annotate(input_path: Path, targets_path: Path, build_dir: Path, out_path: Pa
             image_check = (percept.meta or {}).get("image_check")
             key, field = _pick_field(percept, target, policy)
 
-            if _matrix_cell_target(task, target) or field is None:
+            # Whole-line transcription must preserve the source punctuation and
+            # internal spaces. A parsed field value cannot reconstruct them.
+            if _matrix_cell_target(task, target) or _whole_line_target(target) or field is None:
                 if not hasattr(perceiver, "annotation_target"):
                     raise ValueError("target_specific_extractor_unavailable")
                 observed = perceiver.annotation_target(task, target)

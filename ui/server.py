@@ -10,12 +10,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -124,9 +127,38 @@ def rows(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
+def run_info(run: Path) -> dict:
+    """Return recorded dependencies; never infer missing provenance as a fact."""
+    state = load_state()
+    inputs = run.with_suffix(".input.jsonl")
+    if not inputs.exists():
+        job_inputs = JOBS_DIR / run.stem / "input.jsonl"
+        if job_inputs.exists():
+            inputs = job_inputs
+    tasks = rows(inputs) if inputs.exists() else []
+    signatures = {
+        t["audit_unit_id"]: hashlib.sha256(
+            json.dumps(t, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest() for t in tasks if t.get("audit_unit_id")
+    }
+    return {"run": run.name, "version": (state.get("run_versions") or {}).get(run.name),
+            "perceiver": (state.get("run_perceivers") or {}).get(run.name),
+            "input_signatures": signatures, "input_recorded": inputs.exists()}
+
+
 def latest_run(state: dict) -> Path | None:
     run = state.get("last_infer")
     return RUNS / run if run else None
+
+
+def stored_run(name: str | None) -> Path | None:
+    """Select a prediction file by its exact stored name, never by a path."""
+    if not name:
+        return latest_run(load_state())
+    if Path(name).name != name or not name.endswith(".jsonl") or name.endswith((".input.jsonl", ".trace.jsonl")):
+        return None
+    candidate = RUNS / name
+    return candidate if candidate.is_file() else None
 
 
 # ---------------------------------------------------------------- 版本库
@@ -248,6 +280,7 @@ def import_rules(path: Path) -> dict:
 
 def build_one(rule_id: str | None, version: str | None) -> dict:
     from audit.build import compile_rules
+    from audit.build.governance import refresh_b001_records
     from audit.version.artifacts import content_version, manifest_entry, read_jsonl, write_json
 
     vid, adir = working_version()
@@ -276,6 +309,8 @@ def build_one(rule_id: str | None, version: str | None) -> dict:
                                if not (e["rule_id"] == compiled["rule_id"]
                                        and e["rule_version"] == compiled["version"])] + [entry]
     write_json(manifest_path, manifest)
+    if any(r["rule_id"] == "B001" for r in target):
+        refresh_b001_records(adir)
     return {"ok": True, "built": len(target), "version": vid,
             "rules": [f"{r['rule_id']}@{r['version']}" for r in target]}
 
@@ -305,6 +340,7 @@ def run_infer(perceiver: str, limit: int, data_root: str | None = None) -> dict:
     infer(tmp_input, adir, out, perceiver=perceiver_obj, data_root=root)
     state = load_state()
     state.setdefault("run_versions", {})[out.name] = vid
+    state.setdefault("run_perceivers", {})[out.name] = perceiver
     save_state(state)
     return {"run": out.name, "units": len(tasks), "version": vid,
             "path": str(out.relative_to(ROOT))}
@@ -330,15 +366,18 @@ def version_dir_for_run(run: Path, preds: list[dict]) -> Path:
     return best or active_version()[1]
 
 
-def unit_detail(unit_id: str) -> dict:
-    state = load_state()
-    run = latest_run(state)
+def unit_detail(unit_id: str, run_name: str | None = None) -> dict:
+    run = stored_run(run_name)
     if not run or not run.exists():
-        return {"error": "no_run"}
+        return {"error": "run_not_found"}
     preds = {r["audit_unit_id"]: r for r in rows(run)}
     if unit_id not in preds:
         return {"error": "unit_not_found"}
     run_input = run.with_suffix(".input.jsonl")
+    if not run_input.exists():
+        job_input = JOBS_DIR / run.stem / "input.jsonl"
+        if job_input.exists():
+            run_input = job_input
     task = next((t for t in rows(run_input) if t["audit_unit_id"] == unit_id), None)
     if task is None:
         task = next((t for t in rows(DEFAULT_DATA / "audit_inputs.jsonl") if t["audit_unit_id"] == unit_id), None)
@@ -360,12 +399,23 @@ def unit_detail(unit_id: str) -> dict:
     citations_path = adir / "engine" / "citations.json"
     citations = json.loads(citations_path.read_text(encoding="utf-8")) if citations_path.exists() else {}
     cite_entry = citations.get(f"{key}#1", {})
+    governance_path = adir / "governance" / f"{key}.json"
+    governance = (json.loads(governance_path.read_text(encoding="utf-8"))
+                  if governance_path.exists() else None)
+    if governance is None and task["rule_id"] == "B001" and artifact:
+        from audit.build.governance import build_b001_record
+        runtime = json.loads((adir / "engine" / "runtime.json").read_text(encoding="utf-8"))
+        governance = build_b001_record(artifact, citations, runtime, adir)
+    if governance and governance.get("artifact", {}).get("version") != artifact.get("artifact_version"):
+        governance = None
     return {
+        "run": run.name,
         "unit": preds[unit_id],
         "task": task,
         "version": adir.name,
         "rule": {"rule_id": task["rule_id"], "version": task["rule_version"],
                  "text": artifact.get("rule_text", ""), "citation": cite_entry},
+        "governance": governance,
         "materials": task["materials"],
     }
 
@@ -373,15 +423,28 @@ def unit_detail(unit_id: str) -> dict:
 def list_versions() -> dict:
     ensure_baseline()
     state = load_state()
+    baseline_manifest = VERSIONS / state["baseline_version"] / "artifact_manifest.json"
+    baseline_entries = json.loads(baseline_manifest.read_text(encoding="utf-8")).get("entries", [])
+    baseline_hashes = {f"{e['rule_id']}@{e['rule_version']}": e.get("sha256")
+                       for e in baseline_entries}
     items = []
     for d in sorted(VERSIONS.iterdir()):
         manifest_path = d / "artifact_manifest.json"
         if not manifest_path.exists():
             continue
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entries = manifest.get("entries", [])
+        current_hashes = {f"{e['rule_id']}@{e['rule_version']}": e.get("sha256")
+                          for e in entries}
+        changed = sorted(k for k in current_hashes.keys() | baseline_hashes.keys()
+                         if current_hashes.get(k) != baseline_hashes.get(k))
         items.append({
             "id": d.name,
-            "entries": len(manifest.get("entries", [])),
+            "entries": len(entries),
+            "has_feedback_report": (d / "iteration_report.json").is_file(),
+            "changed_from_baseline": changed,
+            "unchanged_from_baseline": sum(current_hashes.get(k) == v
+                                           for k, v in baseline_hashes.items()),
             "active": d.name == state.get("active_version"),
             "baseline": d.name == state.get("baseline_version"),
         })
@@ -414,7 +477,21 @@ def compare_runs(baseline_run: str, candidate_run: str) -> dict:
         )
         if proc.returncode != 0 or not out.exists():
             return {"error": "compare_failed", "detail": (proc.stderr or "")[:300]}
-        return json.loads(out.read_text(encoding="utf-8"))
+        report = json.loads(out.read_text(encoding="utf-8"))
+        baseline_info, candidate_info = run_info(base), run_info(cand)
+        shared = baseline_info["input_signatures"].keys() & candidate_info["input_signatures"].keys()
+        same_inputs = bool(shared) and all(
+            baseline_info["input_signatures"][uid] == candidate_info["input_signatures"][uid]
+            for uid in shared)
+        report["comparability"] = {
+            "baseline": {k: v for k, v in baseline_info.items() if k != "input_signatures"},
+            "candidate": {k: v for k, v in candidate_info.items() if k != "input_signatures"},
+            "same_shared_inputs": same_inputs if shared else None,
+            "input_provenance_complete": baseline_info["input_recorded"] and candidate_info["input_recorded"],
+            "same_perceiver": (baseline_info["perceiver"] == candidate_info["perceiver"]
+                               if baseline_info["perceiver"] and candidate_info["perceiver"] else None),
+        }
+        return report
 
 
 def latest_non_baseline() -> str | None:
@@ -434,7 +511,21 @@ def rollback() -> dict:
     return set_active(state.get("baseline_version") or ensure_baseline())
 
 
-def evaluate_plugin(plugin_id: str) -> dict:
+def feedback_preview(packet: dict) -> dict:
+    from audit.version.artifacts import path_digest
+
+    state = load_state()
+    vid = state.get("baseline_version") or ensure_baseline()
+    base = VERSIONS / vid
+    actual = path_digest(base)
+    expected = packet.get("base_artifact_sha256")
+    return {"baseline": vid, "baseline_sha256": actual,
+            "feedback_id": packet.get("feedback_id"),
+            "items": len(packet.get("items") or []), "matches": expected == actual,
+            "feedback_sha256": expected, "active": load_state().get("active_version")}
+
+
+def evaluate_plugin(plugin_id: str, run_name: str | None = None) -> dict:
     from audit.commands.evaluate import evaluate
 
     if plugin_id not in PLUGINS:
@@ -443,17 +534,31 @@ def evaluate_plugin(plugin_id: str) -> dict:
     if state.get("plugins", {}).get(plugin_id) is False:
         return {"error": "plugin_disabled", "plugin_id": plugin_id,
                 "note": "插件已禁用：不调用、不影响其他插件"}
-    run = latest_run(state)
+    run = stored_run(run_name)
     if not run or not run.exists():
-        return {"error": "no_run"}
-    inputs_path = DEFAULT_DATA / "audit_inputs.jsonl"
+        return {"error": "run_not_found" if run_name else "no_run"}
+    inputs_path = run.with_suffix(".input.jsonl")
+    if not inputs_path.exists():
+        inputs_path = JOBS_DIR / run.stem / "input.jsonl"
+    if not inputs_path.exists():
+        return {"error": "run_input_not_found", "run": run.name,
+                "hint": "这次运行缺少当时的题目快照，无法可靠评估。请重新审核并保存完整运行记录。"}
     if not inputs_path.exists() or not DEFAULT_GOLD.exists():
         missing = [str(p) for p in (inputs_path, DEFAULT_GOLD) if not p.exists()]
         return {"error": "data_not_found", "missing": missing,
                 "hint": "请启动时通过 --data-root/--references 或 --kit 指定数据与真值路径。"}
     out = ROOT / "ui" / f"report-{plugin_id}.json"
-    return evaluate(PLUGINS[plugin_id]["module"], inputs_path,
-                    run, DEFAULT_GOLD, out, root=ROOT)
+    info = run_info(run)
+    artifact_dir = VERSIONS / info["version"] if info["version"] else None
+    if plugin_id == "evidence" and (artifact_dir is None or not artifact_dir.is_dir()):
+        return {"error": "run_artifact_not_found", "run": run.name,
+                "hint": "无法确认这次审核使用的规则产物；不能用当前版本代替旧版本核验证据。"}
+    report = evaluate(PLUGINS[plugin_id]["module"], inputs_path,
+                      run, DEFAULT_GOLD, out, root=ROOT, scope_inputs=True,
+                      artifact_dir=artifact_dir if plugin_id == "evidence" else None)
+    return {**report, "evaluated_run": run.name,
+            "run_version": info["version"], "perceiver": info["perceiver"],
+            "active_version": active_version()[0]}
 
 
 
@@ -478,6 +583,7 @@ def _publish(job) -> None:
     state = load_state()
     state["last_infer"] = target.name
     state.setdefault("run_versions", {})[target.name] = job.state.get("version")
+    state.setdefault("run_perceivers", {})[target.name] = job.state.get("perceiver")
     if target.name not in state["runs"]:
         state["runs"].append(target.name)
     save_state(state)
@@ -491,20 +597,29 @@ def _run_job(job, stop, perceiver_kind: str) -> None:
     data_root = Path(job.state.get("data_root") or DEFAULT_DATA)
     artifacts = Path(job.state.get("artifacts") or active_version()[1])
     job.set_status("running")
+    final_status = "done"
     try:
         infer(job.root / "input.jsonl", artifacts, job.out_path,
               perceiver=_perceiver_for(perceiver_kind, data_root), data_root=data_root,
               job=job, stop=stop)
-        job.set_status("stopped" if stop.is_set() else "done")
+        final_status = "stopped" if stop.is_set() else "done"
     except Exception as exc:  # noqa: BLE001
-        job.set_status(f"error: {type(exc).__name__}: {exc}"[:200])
+        final_status = f"error: {type(exc).__name__}: {exc}"[:200]
     finally:
-        _publish(job)
+        try:
+            _publish(job)
+        except Exception as exc:  # noqa: BLE001
+            final_status = f"error: publish: {type(exc).__name__}: {exc}"[:200]
+        job.set_status(final_status)
+        if CURRENT.get("job_id") == job.root.name:
+            CURRENT["stop"] = None
 
 
 def start_job(perceiver: str, limit: int, data_root: str | None = None) -> dict:
     from audit.jobs import Job
 
+    if CURRENT.get("stop") is not None:
+        return {"error": "job_already_running", "job_id": CURRENT.get("job_id")}
     root = Path(data_root) if data_root else DEFAULT_DATA
     input_file = root / "audit_inputs.jsonl"
     if not input_file.exists():
@@ -515,12 +630,13 @@ def start_job(perceiver: str, limit: int, data_root: str | None = None) -> dict:
         tasks = tasks[:limit]
     if not tasks:
         return {"error": "empty_input", "path": str(input_file)}
-    job_root = JOBS_DIR / (time.strftime("%Y%m%d-%H%M%S") + f"-infer-{perceiver}")
+    job_root = JOBS_DIR / (time.strftime("%Y%m%d-%H%M%S") + f"-infer-{perceiver}-{uuid.uuid4().hex[:8]}")
     job = Job(job_root, "infer", [t["audit_unit_id"] for t in tasks])
     job.state["data_root"] = str(root)
     vid, adir = active_version()
     job.state["artifacts"] = str(adir)
     job.state["version"] = vid
+    job.state["perceiver"] = perceiver
     job.set_status("pending")
     (job_root / "input.jsonl").write_text(
         "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in tasks), encoding="utf-8")
@@ -541,12 +657,19 @@ def stop_job() -> dict:
 def resume_job(job_id: str) -> dict:
     from audit.jobs import Job
 
+    if Path(job_id).name != job_id:
+        return {"error": "invalid_job_id"}
     job = Job.open(JOBS_DIR / job_id)
+    counts = job.counts()
+    if counts["pending"] == 0 and counts["error"] == 0:
+        return {"error": "no_pending_units", "job_id": job_id}
+    if CURRENT.get("job_id") == job_id and CURRENT.get("stop") is not None:
+        return {"error": "job_already_running", "job_id": job_id}
     stop = threading.Event()
     CURRENT.update(job_id=job_id, stop=stop)
-    kind = "vlm" if "vlm" in job_id else "null"
+    kind = job.state.get("perceiver") or ("vlm" if "-infer-vlm" in job_id else "null")
     threading.Thread(target=_run_job, args=(job, stop, kind), daemon=True).start()
-    return job.counts()
+    return counts
 
 
 def job_status(job_id: str | None = None) -> dict:
@@ -558,6 +681,7 @@ def job_status(job_id: str | None = None) -> dict:
         return {"error": "no_job"}
     job = Job.open(JOBS_DIR / job_id)
     counts = job.counts()
+    counts["live"] = CURRENT.get("job_id") == job_id and CURRENT.get("stop") is not None
     counts["items"] = [{"id": i["id"], "status": i["status"]} for i in job.state["items"]][:200]
     return counts
 
@@ -593,8 +717,9 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 return self._send(200, (ROOT / "ui" / "index.html").read_bytes(), "text/html; charset=utf-8")
             if path == "/api/state":
-                return self._json(load_state())
+                return self._json({**load_state(), "ui_api_version": "run-bound-evaluate-v1"})
             if path == "/api/rules":
+                from audit.build.compile_rules import RULE_FIELDS, compile_rule
                 manifest = {}
                 _, adir = active_version()
                 mp = adir / "artifact_manifest.json"
@@ -604,35 +729,84 @@ class Handler(BaseHTTPRequestHandler):
                 rules_path = _resolved_rules_path()
                 raw_items = (import_rules(rules_path).get("items", [])
                              if rules_path.exists() else _rules_from_artifacts(adir))
-                items = [dict(r, built=f"{r['rule_id']}@{r['version']}" in manifest,
-                              artifact_version=manifest.get(f"{r['rule_id']}@{r['version']}", {}).get("artifact_version"),
-                              sha256=manifest.get(f"{r['rule_id']}@{r['version']}", {}).get("sha256", "")[:12])
-                         for r in raw_items]
+                source_rules = {}
+                if rules_path.exists():
+                    for source_line in rules_path.read_text(encoding="utf-8-sig").splitlines():
+                        try:
+                            source_row = json.loads(source_line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(source_row, dict) and source_row.get("rule_id") and source_row.get("version"):
+                            source_rules[f"{source_row['rule_id']}@{source_row['version']}"] = source_row
+                items = []
+                for r in raw_items:
+                    key = f"{r['rule_id']}@{r['version']}"
+                    entry = manifest.get(key)
+                    artifact = None
+                    if entry:
+                        artifact_path = adir / entry["path"]
+                        if artifact_path.exists():
+                            artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+                    source_row = source_rules.get(key, r)
+                    source_changed = artifact is not None and key in source_rules and any(
+                        source_row.get(field) != artifact.get(field) for field in RULE_FIELDS)
+                    policy_changed = (artifact is not None and bool(source_rules.get(key))
+                                      and compile_rule(source_row)["artifact_version"]
+                                      != artifact.get("artifact_version"))
+                    stale = source_changed or policy_changed
+                    stale_reason = ("rule_source_changed" if source_changed else
+                                    "policy_code_changed" if policy_changed else None)
+                    items.append(dict(r, built=artifact is not None, stale=stale,
+                                      stale_reason=stale_reason,
+                                      artifact_version=entry.get("artifact_version") if entry else None,
+                                      sha256=(entry.get("sha256") or "")[:12] if entry else ""))
                 return self._json({"rules": items, "count": len(items),
                                    "built": sum(1 for i in items if i["built"]),
+                                   "stale": sum(1 for i in items if i["stale"]),
                                    "source": str(rules_path) if rules_path.exists() else str(adir / "engine" / "rules")})
             if path == "/api/units":
-                state = load_state()
-                run = latest_run(state)
+                requested_run = (qs.get("run") or [None])[0]
+                run = stored_run(requested_run)
                 if not run or not run.exists():
-                    return self._json({"units": []})
+                    return self._json({"error": "run_not_found"} if requested_run else
+                                      {"units": [], "active_version": active_version()[0]},
+                                      404 if requested_run else 200)
                 preds = rows(run)
-                return self._json({"units": [{"id": p["audit_unit_id"], "rule": p["rule_id"],
+                run_version = run_info(run)["version"] or version_dir_for_run(run, preds).name
+                return self._json({"run": run.name, "run_version": run_version,
+                                   "active_version": active_version()[0],
+                                   "historical": run_version != active_version()[0],
+                                   "units": [{"id": p["audit_unit_id"], "rule": p["rule_id"],
                                               "version": p["rule_version"], "label": p.get("label"),
                                               "applicability": p.get("applicability"),
                                               "reason_code": p.get("reason_code"),
                                               "evidence": len(p.get("evidence") or [])} for p in preds]})
             if path == "/api/unit":
-                return self._json(unit_detail(qs.get("id", [""])[0]))
+                return self._json(unit_detail(qs.get("id", [""])[0], (qs.get("run") or [None])[0]))
             if path == "/api/versions":
                 return self._json(list_versions())
+            if path == "/api/iteration/report":
+                ensure_baseline()
+                version_id = (qs.get("version") or [""])[0]
+                # Resolve only a version already listed under the version library.
+                versions = {d.name: d for d in VERSIONS.iterdir() if d.is_dir()}
+                version_dir = versions.get(version_id)
+                if version_dir is None:
+                    return self._json({"error": "version_not_found"}, 404)
+                report_path = version_dir / "iteration_report.json"
+                if not report_path.is_file():
+                    return self._json({"error": "feedback_report_not_found"}, 404)
+                return self._json({"version": version_id,
+                                   "report": json.loads(report_path.read_text(encoding="utf-8"))})
             if path == "/api/runs":
                 RUNS.mkdir(parents=True, exist_ok=True)
                 items = []
-                for f in sorted(RUNS.glob("*.jsonl"), reverse=True)[:20]:
+                for f in sorted(RUNS.glob("*.jsonl"), reverse=True):
                     if f.name.endswith((".input.jsonl", ".trace.jsonl")):
                         continue
-                    items.append({"run": f.name, "units": len(rows(f))})
+                    info = run_info(f)
+                    items.append({"run": f.name, "units": len(rows(f)),
+                                  "version": info["version"], "perceiver": info["perceiver"]})
                 return self._json({"runs": items})
             if path == "/api/compare":
                 base = (qs.get("baseline") or [""])[0]
@@ -649,7 +823,9 @@ class Handler(BaseHTTPRequestHandler):
                     if (d / "state.json").exists():
                         from audit.jobs import Job
                         j = Job.open(d)
-                        jobs.append(j.counts())
+                        item = j.counts()
+                        item["live"] = CURRENT.get("job_id") == item["job_id"] and CURRENT.get("stop") is not None
+                        jobs.append(item)
                 return self._json({"jobs": jobs})
             if path == "/api/export":
                 state = load_state()
@@ -731,19 +907,36 @@ class Handler(BaseHTTPRequestHandler):
                     save_state(state)
                     return self._json({"plugins": state["plugins"]})
                 if path == "/api/evaluate":
-                    report = evaluate_plugin(body.get("plugin", "conclusion"))
+                    report = evaluate_plugin(body.get("plugin", "conclusion"), body.get("run"))
                     state = load_state()
                     state["last_evaluate"][body.get("plugin", "conclusion")] = report.get("metrics")
                     save_state(state)
                     return self._json(report)
                 if path == "/api/iterate":
                     from audit.commands.iterate import iterate
-                    _, adir = active_version()
-                    base = Path(body.get("base") or adir)
+                    state = load_state()
+                    baseline = state.get("baseline_version") or ensure_baseline()
+                    base = VERSIONS / baseline
+                    if body.get("base") and Path(body["base"]).resolve() != base.resolve():
+                        return self._json({"error": "feedback_must_use_baseline"}, 400)
                     out_id = time.strftime("%Y%m%d-%H%M%S") + "-candidate"
                     out = VERSIONS / out_id
-                    report = iterate(base, Path(body["feedback"]), Path(body["input"]), out)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        feedback = Path(tmp) / "feedback.json"
+                        repair = Path(tmp) / "repair.jsonl"
+                        if "feedback_data" in body:
+                            feedback.write_text(body["feedback_data"], encoding="utf-8")
+                            repair.write_text(body["input_data"], encoding="utf-8")
+                        else:
+                            feedback, repair = Path(body["feedback"]), Path(body["input"])
+                        preview = feedback_preview(json.loads(feedback.read_text(encoding="utf-8")))
+                        if not preview["matches"]:
+                            return self._json({"error": "feedback_baseline_hash_mismatch", **preview}, 400)
+                        report = iterate(base, feedback, repair, out)
                     return self._json({**report, "version": out_id})
+                if path == "/api/feedback/preview":
+                    packet = json.loads(body["feedback_data"]) if "feedback_data" in body else json.loads(Path(body["feedback"]).read_text(encoding="utf-8"))
+                    return self._json(feedback_preview(packet))
                 if path == "/api/job/start":
                     return self._json(start_job(body.get("perceiver", "null"),
                                                 int(body.get("limit") or 0),

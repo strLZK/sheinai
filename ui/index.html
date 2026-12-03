@@ -268,6 +268,20 @@
     flex-wrap: wrap;
   }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .compare-choice { display: grid; gap: 6px; min-width: 0; font-size: 13px; }
+  .compare-choice select { width: 100%; min-width: 0; }
+  .compare-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+  .feedback-report { margin-top: 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 14px; }
+  .feedback-report-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .feedback-decision { border-top: 1px solid var(--line); padding: 12px 0 0; margin-top: 12px; min-width: 0; overflow-wrap: anywhere; }
+  .feedback-decision p { margin: 6px 0; }
+  .feedback-cite { margin: 8px 0; padding: 8px 10px; background: var(--surface-2); border-left: 3px solid var(--brand); font-size: 12.5px; line-height: 1.6; }
+  .version-link-panel { border-left: 4px solid var(--brand); }
+  .version-run-row { display: grid; grid-template-columns: minmax(0, 2fr) 70px 95px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); font-size: 12.5px; }
+  .version-run-row > * { min-width: 0; overflow-wrap: anywhere; }
+  @media (max-width: 850px) { .version-run-row { grid-template-columns: 1fr auto; } .version-run-row .muted { display: none; } }
+  @media (max-width: 720px) { .compare-grid { grid-template-columns: 1fr; } }
 
   button.act, a.act {
     display: inline-flex;
@@ -638,12 +652,12 @@
     </button>
     <button data-tab="build">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
-      构建状态
+      规则构建
       <span class="nav-count" id="navBuildCount">—</span>
     </button>
     <button data-tab="evidence">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/><path d="M11 8v6M8 11h6"/></svg>
-      审核证据
+      商品审核
       <span class="nav-count" id="navUnitCount">—</span>
     </button>
     <button data-tab="versions">
@@ -662,6 +676,7 @@
   </nav>
 
   <div class="workspace">
+    <div id="backendVersionWarning" class="alert"></div>
     <!-- ==================== 1. 规则管理 ==================== -->
     <section id="rules" class="active">
       <div class="page-head">
@@ -671,18 +686,19 @@
         </div>
         <div class="row">
           <button class="act" onclick="importRules()">导入全部规则</button>
-          <button class="act ghost" onclick="buildAll()">重建全部产物</button>
+          <button class="act ghost" onclick="buildAll()">重建全部并切换版本</button>
         </div>
       </div>
 
       <div class="kpis">
-        <div class="kpi brand"><div class="k-label">唯一规则数</div><div class="k-val" id="kpiRuleTotal">—</div></div>
+        <div class="kpi brand"><div class="k-label">规则版本数</div><div class="k-val" id="kpiRuleTotal">—</div></div>
         <div class="kpi ok"><div class="k-label">已构建可执行产物</div><div class="k-val" id="kpiRuleBuilt">—</div></div>
-        <div class="kpi warn"><div class="k-label">待构建</div><div class="k-val" id="kpiRulePending">—</div></div>
+        <div class="kpi warn"><div class="k-label">待构建或原文已变</div><div class="k-val" id="kpiRulePending">—</div></div>
         <div class="kpi"><div class="k-label">最近导入异常行</div><div class="k-val" id="kpiRuleErr">0</div></div>
       </div>
 
       <div id="rulesAlert" class="alert"></div>
+      <p class="muted" id="ruleSourceInfo" style="margin:8px 0 14px;font-size:12px"></p>
 
       <div class="card">
         <div class="row">
@@ -720,32 +736,15 @@
     <section id="build">
       <div class="page-head">
         <div>
-          <h2>构建状态与可续跑任务</h2>
-          <p class="sub">单条真实构建、状态过滤、批量中断恢复与合规结果导出。</p>
+          <h2>规则构建</h2>
+          <p class="sub">将规则原文编译为审核程序可用的产物；可查看状态并单条重建。</p>
         </div>
         <div class="row">
-          <a class="act ghost" href="/api/export" download="predictions.jsonl">导出结果 JSONL</a>
-          <button class="act" onclick="renderBuild(); loadJobs();">刷新状态</button>
+          <button class="act" onclick="renderBuild()">刷新构建状态</button>
         </div>
       </div>
 
       <div id="buildAlert" class="alert"></div>
-
-      <div class="card">
-        <h3>批量审核任务（可中断 · 持久化续跑）</h3>
-        <div class="row">
-          <select id="jobPerceiver">
-            <option value="null">无模型（纯规则）</option>
-            <option value="vlm">视觉模型（VLM）</option>
-          </select>
-          <input type="text" id="jobLimit" value="20" style="width:110px" placeholder="空=全量" title="单元数量上限，留空或 0 表示全量" />
-          <button class="act" onclick="startJob()">启动批量任务</button>
-          <button class="act danger" onclick="stopJob()">停止任务</button>
-          <button class="act ghost" onclick="loadJobs()">刷新列表</button>
-        </div>
-        <div id="jobProgress" class="muted" style="margin-top:12px">当前无进行中的批量任务</div>
-        <div id="jobList" style="margin-top:12px"></div>
-      </div>
 
       <div class="card card-flush">
         <div class="card-head">
@@ -777,27 +776,39 @@
     <section id="evidence">
       <div class="page-head">
         <div>
-          <h2>审核证据溯源</h2>
-          <p class="sub">逐单元核查：规则 ID/版本 → 原文依据 → 结论理由 → 材料/页码/区域定位 → 执行产物哈希。</p>
+          <h2>商品审核与证据</h2>
+          <p class="sub">选择审核数量和识别方式，查看进度；完成后逐题核对结论、规则与原图证据。</p>
         </div>
+        <a class="act ghost" href="/api/export" download="predictions.jsonl">导出最近结果 JSONL</a>
       </div>
 
       <div id="inferAlert" class="alert"></div>
 
       <div class="card">
+        <h3>开始审核</h3>
+        <p class="muted" id="auditVersionInfo">正在读取活动版本…</p>
         <div class="row">
-          <select id="perceiver">
+          <label>识别方式 <select id="jobPerceiver">
             <option value="null">无模型（快，纯规则）</option>
             <option value="vlm">视觉模型（需配置 API）</option>
-          </select>
-          <input type="text" id="limit" value="10" style="width:90px" title="单元数量上限" />
-          <label class="row" style="gap:6px;font-size:13px;color:var(--ink-2);cursor:pointer">
-            <input type="checkbox" id="allUnits" /> 全量运行
-          </label>
-          <button class="act" id="runBtn" onclick="runInfer()">运行审核</button>
+          </select></label>
+          <label>审核前几题 <input type="number" min="0" id="jobLimit" value="10" style="width:90px" title="填写 0 表示全部" /></label>
+          <span class="muted">填 0 审核全部；每次运行都会保存进度，可停止后继续。</span>
+          <button class="act" id="runBtn" onclick="startJob()">开始审核</button>
+          <button class="act danger" onclick="stopJob()">停止</button>
           <span class="spacer"></span>
           <span class="pill mono" id="inferInfo">—</span>
         </div>
+        <div id="jobProgress" class="muted" style="margin-top:12px">当前没有运行中的任务</div>
+        <h3 style="margin-top:16px">历史任务</h3>
+        <div id="jobList"></div>
+      </div>
+
+      <div class="card">
+        <label>查看已保存的审核运行
+          <select id="auditRunSelect" onchange="selectAuditRun()" style="min-width:260px;max-width:100%"></select>
+        </label>
+        <p class="muted" id="auditRunDetail" style="margin:8px 0 0">运行完成后可在这里切换查看，旧结论和证据不会因版本切换而消失。</p>
       </div>
 
       <div class="kpis" id="unitKpis">
@@ -839,7 +850,7 @@
       <div class="page-head">
         <div>
           <h2>版本管理与运行对比</h2>
-          <p class="sub">管理基线与候选产物版本（激活 / 回滚），并在隔离评测进程中比较两次运行结果。</p>
+          <p class="sub">本地切换产物用于演示与回归测试；正式发布资格由组织方保护集核验。可比较两次运行结果。</p>
         </div>
         <div class="row">
           <button class="act ghost" onclick="loadVersions()">刷新版本</button>
@@ -848,6 +859,24 @@
       </div>
 
       <div id="versionAlert" class="alert"></div>
+
+      <div class="card version-link-panel">
+        <h3>现在使用哪套规则？</h3>
+        <div id="activeVersionSummary" class="muted">正在读取版本与运行记录…</div>
+      </div>
+
+      <div class="card">
+        <h3>处理教师反馈</h3>
+        <p class="muted">① 选择组织方给的反馈文件和对应题目文件　② 检查反馈是否属于当前基线　③ 生成候选并查看每条处理理由。</p>
+        <div class="row">
+          <label>教师反馈文件（JSON）<input id="feedbackFile" type="file" accept=".json,application/json" onchange="previewFeedback()"></label>
+          <label>对应题目文件（JSONL）<input id="repairFile" type="file" accept=".jsonl,.txt"></label>
+        </div>
+        <div id="feedbackPreview" class="muted" style="margin:12px 0">请选择反馈文件，系统将核对它绑定的基线版本。</div>
+        <div class="row"><button class="act" id="candidateButton" onclick="createCandidate()" disabled>生成候选版本</button>
+          <button class="act ghost" onclick="resetFeedbackForm()">重新选择文件</button></div>
+        <div id="feedbackReport" style="margin-top:12px"></div>
+      </div>
 
       <div class="card card-flush">
         <div class="card-head">
@@ -858,9 +887,12 @@
             <thead>
               <tr>
                 <th>版本 ID</th>
+                <th>来源</th>
                 <th>产物条目数</th>
+                <th>相对基线变化</th>
+                <th>已保存审核</th>
                 <th>状态</th>
-                <th style="width:120px">操作</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody id="versionList"></tbody>
@@ -868,16 +900,24 @@
         </div>
       </div>
 
+      <div class="card" id="versionRunPanel">
+        <h3 id="versionRunTitle">某个版本被哪些审核使用？</h3>
+        <p class="muted" id="versionRunHint">在上方版本列表点击“查看审核运行”。</p>
+        <div id="versionRunList"></div>
+      </div>
+
       <div class="card">
-        <h3>两次运行结果对比（真值仅在独立子进程读取）</h3>
-        <div class="row">
-          <label class="muted" style="font-size:12.5px">基线运行</label>
-          <select id="baseRun" style="min-width:220px"></select>
-          <label class="muted" style="font-size:12.5px">候选运行</label>
-          <select id="candRun" style="min-width:220px"></select>
-          <button class="act" onclick="compareRuns()">比较两次运行</button>
-          <span class="pill mono" id="compareInfo">—</span>
+        <h3>比较两次审核结果</h3>
+        <p class="muted">选择两次已保存的审核。系统只比较两次都做过的题，并用公开参考答案统计哪些题判对了。</p>
+        <div class="compare-grid">
+          <label class="compare-choice">第一次运行<select id="baseRun" onchange="showRunSelection()"></select><span class="muted" id="baseRunDetail">—</span></label>
+          <label class="compare-choice">第二次运行<select id="candRun" onchange="showRunSelection()"></select><span class="muted" id="candRunDetail">—</span></label>
         </div>
+        <div class="compare-actions">
+          <button class="act" onclick="compareRuns()">查看对比结果</button>
+          <span class="muted">参考答案仅供评估使用，不参与商品审核。</span>
+        </div>
+        <div class="pill mono" id="compareInfo" style="margin-top:12px">—</div>
         <div id="versionSummary" style="margin-top:14px"></div>
       </div>
     </section>
@@ -893,6 +933,12 @@
       </div>
 
       <div id="pluginAlert" class="alert"></div>
+      <div class="card">
+        <label>评估哪次审核
+          <select id="pluginRunSelect" onchange="selectPluginRun()" style="min-width:280px;max-width:100%"></select>
+        </label>
+        <p class="muted" id="pluginRunDetail" style="margin:8px 0 0">选择已保存的审核结果；插件只评估这次运行。</p>
+      </div>
       <div class="plugin-grid" id="pluginBox"></div>
       <div id="pluginMetrics" class="kpis" style="display:none"></div>
 
@@ -919,6 +965,14 @@ let BUILD_FILTER = 'all';
 let UNIT_FILTER = 'all';
 let SELECTED_UNIT = null;
 let JOB_ID = null;
+let SELECTED_RUN = null;
+let AUDIT_VIEW_REQUEST = 0;
+let UNIT_DETAIL_REQUEST = 0;
+let DISPLAYED_RUN = null;
+let RUN_OPTIONS = [];
+let SELECTED_VERSION = null;
+let SELECTED_PLUGIN_RUN = null;
+let BACKEND_COMPATIBLE = true;
 
 function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, c => ({
@@ -965,24 +1019,32 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
   document.querySelectorAll('section').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
   $('#' + b.dataset.tab).classList.add('active');
-  if (b.dataset.tab === 'build') { renderBuild(); loadJobs(); }
-  if (b.dataset.tab === 'evidence') loadUnits();
+  if (b.dataset.tab === 'build') renderBuild();
+  if (b.dataset.tab === 'evidence') { loadJobs(); loadUnits(); }
   if (b.dataset.tab === 'versions') loadVersions();
+  if (b.dataset.tab === 'plugins') loadPluginRuns();
 });
 
 function updateActiveBadge(st) {
   const isCand = st.active_version && st.active_version !== st.baseline_version;
   $('#activeBadge').className = 'badge' + (isCand ? ' cand' : '');
-  $('#activeBadgeText').textContent = isCand ? `候选版本 · ${st.active_version}` : '基线版本';
+  $('#activeBadgeText').textContent = isCand ? `活动版本 · ${st.active_version}` : '基线版本';
   $('#runInfo').textContent = st.last_infer ? ('最近运行：' + st.last_infer) : '尚未运行审核';
 }
 
 async function boot() {
   const st = await api('/api/state');
+  if (st.ui_api_version !== 'run-bound-evaluate-v1') {
+    BACKEND_COMPATIBLE = false;
+    showAlert('backendVersionWarning', 'err', '界面与服务版本不一致',
+      '页面已更新，但当前运行的 Python 服务还是旧代码。历史运行选择和插件评估可能读错记录。',
+      '停止原来的 UI 服务，重新执行 python -B ui/server.py，再刷新页面。');
+  }
   updateActiveBadge(st);
   renderPlugins(st.plugins || {});
   await importRules();
   loadUnits(true);
+  loadJobs();
   loadVersions(true);
 }
 
@@ -1007,7 +1069,9 @@ async function importRules(customPath = '') {
   }
   const list = await api('/api/rules');
   RULES = list.rules || [];
-  const built = RULES.filter(x => x.built).length;
+  const built = RULES.filter(x => x.built && !x.stale).length;
+  const advanced = new Set(RULES.filter(r => /^R\d{3}$/.test(r.rule_id)).map(r => r.rule_id)).size;
+  $('#ruleSourceInfo').textContent = `进阶规则 ${advanced} 条；B001 ${RULES.filter(r => r.rule_id === 'B001').length} 个版本；合计 ${RULES.length} 份规则版本。当前规则源：${list.source || '未知'}。原文改变后需重新构建，审核才会使用新产物。`;
   $('#kpiRuleTotal').textContent = RULES.length;
   $('#kpiRuleBuilt').textContent = built;
   $('#kpiRulePending').textContent = RULES.length - built;
@@ -1027,7 +1091,7 @@ function renderRules() {
       <td><strong class="mono">${esc(r.rule_id)}</strong></td>
       <td class="mono muted">${esc(r.version)}</td>
       <td>${esc(r.title || '—')}</td>
-      <td>${r.built ? '<span class="tag pass">已构建</span>' : '<span class="tag">未构建</span>'}</td>
+      <td>${r.stale ? `<span class="tag ambiguous">${r.stale_reason === 'rule_source_changed' ? '规则原文已变' : '策略代码已变'}·需重建</span>` : r.built ? '<span class="tag pass">已构建</span>' : '<span class="tag">未构建</span>'}</td>
       <td class="mono muted">${esc(r.artifact_version || '—')}</td>
       <td class="mono muted">${esc(r.sha256 || '—')}</td>
       <td><button class="act ghost sm" onclick="buildOne('${esc(r.rule_id)}','${esc(r.version)}')">构建</button></td>
@@ -1043,13 +1107,13 @@ function setBuildFilter(val) {
 
 function renderBuild() {
   const items = RULES.filter(r =>
-    BUILD_FILTER === 'all' || (BUILD_FILTER === 'built' ? r.built : !r.built)
+    BUILD_FILTER === 'all' || (BUILD_FILTER === 'built' ? r.built && !r.stale : !r.built || r.stale)
   );
   $('#buildRows').innerHTML = items.map(r => `
     <tr>
       <td><strong class="mono">${esc(r.rule_id)}</strong></td>
       <td class="mono muted">${esc(r.version)}</td>
-      <td>${r.built ? '<span class="tag pass">built</span>' : '<span class="tag">pending</span>'}</td>
+      <td>${r.stale ? '<span class="tag ambiguous">需重建</span>' : r.built ? '<span class="tag pass">built</span>' : '<span class="tag">pending</span>'}</td>
       <td class="mono muted">${esc(r.artifact_version || '—')}</td>
       <td><button class="act ghost sm" onclick="buildOne('${esc(r.rule_id)}','${esc(r.version)}')">重建 / 重试</button></td>
     </tr>`).join('') || '<tr><td colspan="5" class="empty">当前筛选下无匹配规则</td></tr>';
@@ -1076,6 +1140,7 @@ async function buildOne(ruleId, version) {
 
 async function buildAll() {
   showAlert('rulesAlert', '');
+  if (!confirm('将根据当前规则源重建整套产物，并立即切换为新活动版本。原基线会保留。继续吗？')) return;
   const r = await api('/api/build/all', {});
   if (r.error) {
     showAlert('rulesAlert', 'err', '全量构建失败', r.error, '请通过启动参数 --rules / --kit 指定规则文件后再重试。');
@@ -1088,15 +1153,18 @@ async function buildAll() {
 }
 
 async function startJob() {
-  showAlert('buildAlert', '');
+  showAlert('inferAlert', '');
+  const button = $('#runBtn');
+  button.disabled = true;
   const limit = parseInt($('#jobLimit').value || '0', 10) || 0;
   const r = await api('/api/job/start', { perceiver: $('#jobPerceiver').value, limit });
   if (r.error) {
-    showAlert('buildAlert', 'err', '批量任务启动失败', `${r.error}（${r.path || ''}）`, r.hint || '请检查输入数据目录配置。');
+    button.disabled = false;
+    showAlert('inferAlert', 'err', '审核任务启动失败', `${r.error}（${r.path || ''}）`, r.hint || '请检查输入数据目录配置。');
     return;
   }
   JOB_ID = r.job_id;
-  toast(`批量任务已启动：${JOB_ID}`);
+  toast(`审核任务已启动：${JOB_ID}`);
   pollJob();
 }
 
@@ -1108,7 +1176,12 @@ async function stopJob() {
 
 async function resumeJob(id) {
   JOB_ID = id;
-  await api('/api/job/resume', { job_id: id });
+  const r = await api('/api/job/resume', { job_id: id });
+  if (r.error) {
+    showAlert('inferAlert', 'err', '恢复任务失败', r.error);
+    return;
+  }
+  $('#runBtn').disabled = true;
   toast(`已从断点恢复任务：${id}`);
   pollJob();
 }
@@ -1125,13 +1198,39 @@ async function pollJob() {
     </div>
     <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
     <div class="muted num" style="font-size:12.5px">完成 ${s.done} / ${s.total}（${pct}%） · 待处理 ${s.pending} · 失败 ${s.error}</div>`;
-  if (s.status === 'running') setTimeout(pollJob, 1200);
-  else { loadJobs(); loadUnits(true); }
+  if ((s.status === 'running' || s.status === 'pending') && s.live) {
+    setTimeout(pollJob, 1200);
+  } else {
+    $('#runBtn').disabled = false;
+    if ((s.status === 'running' || s.status === 'pending') && !s.live) {
+      showAlert('inferAlert', 'warn', '任务中断，可继续审核',
+        `任务 ${s.job_id} 有 ${s.pending} 条待处理、${s.error} 条失败记录。`,
+        '在历史任务中点击“继续审核”，已完成单元会保留。');
+      loadJobs();
+      return;
+    }
+    if (s.status.startsWith('error')) {
+      showAlert('inferAlert', 'err', '审核任务执行失败', s.status,
+        '历史结果仍可查看；检查错误后可在历史任务中继续审核。');
+      loadJobs();
+      return;
+    }
+    SELECTED_RUN = s.status === 'done' || s.status === 'stopped'
+      ? `${s.job_id}.jsonl` : null;
+    loadJobs();
+    loadUnits();
+  }
 }
 
 async function loadJobs() {
   const r = await api('/api/jobs');
   const items = (r.jobs || []).filter(j => j.kind === 'infer');
+  const running = items.find(j => j.live);
+  if (running && JOB_ID !== running.job_id) {
+    JOB_ID = running.job_id;
+    $('#runBtn').disabled = true;
+    pollJob();
+  }
   $('#jobList').innerHTML = items.slice(0, 6).map(j => {
     const pct = j.total ? Math.round(j.done / j.total * 100) : 0;
     return `
@@ -1139,37 +1238,60 @@ async function loadJobs() {
         <span class="mono" style="min-width:210px">${esc(j.job_id)}</span>
         <span class="tag ${j.status === 'done' ? 'pass' : 'ambiguous'}">${esc(j.status)}</span>
         <span class="muted num">${j.done}/${j.total}（${pct}%）</span>
-        <button class="act ghost sm" onclick="resumeJob('${esc(j.job_id)}')">断点续跑</button>
+        <button class="act ghost sm" ${j.live || (j.pending === 0 && j.error === 0) ? 'disabled' : ''} onclick="resumeJob('${esc(j.job_id)}')">继续审核</button>
       </div>`;
   }).join('') || '<div class="muted" style="font-size:12.5px">暂无历史批量任务</div>';
 }
 
 /* ---- 3. Evidence ---- */
-async function runInfer() {
-  showAlert('inferAlert', '');
-  const btn = $('#runBtn');
-  btn.disabled = true; btn.textContent = '审核中…';
-  try {
-    const limit = $('#allUnits').checked ? 0 : (parseInt($('#limit').value || '10', 10) || 10);
-    const r = await api('/api/infer', { perceiver: $('#perceiver').value, limit });
-    if (r.error) {
-      showAlert('inferAlert', 'err', '审核运行失败', `${r.error}${r.path ? '：' + r.path : ''}`, r.hint || '请检查启动参数 --data-root 或 --kit。');
-      return;
-    }
-    $('#inferInfo').textContent = `${r.units} 单元 · ${r.run}`;
-    $('#runInfo').textContent = '最近运行：' + r.run;
-    toast(`审核完成：${r.units} 个单元`);
-    await loadUnits();
-  } catch (e) {
-    showAlert('inferAlert', 'err', '审核请求异常', String(e), '请确认后端服务运行正常后重试。');
-  } finally {
-    btn.disabled = false; btn.textContent = '运行审核';
-  }
+function selectAuditRun() {
+  SELECTED_RUN = $('#auditRunSelect').value || null;
+  SELECTED_UNIT = null;
+  UNIT_DETAIL_REQUEST++;
+  $('#unitDetail').innerHTML = '<div class="empty">请选择左侧审核单元查看证据。</div>';
+  loadUnits();
 }
 
 async function loadUnits(silent = false) {
-  const r = await api('/api/units');
+  const request = ++AUDIT_VIEW_REQUEST;
+  const wantedRun = SELECTED_RUN;
+  const available = await api('/api/runs');
+  if (request !== AUDIT_VIEW_REQUEST) return;
+  const savedRuns = available.runs || [];
+  const runName = wantedRun && savedRuns.some(x => x.run === wantedRun) ? wantedRun : null;
+  const r = await api('/api/units' + (runName ? '?run=' + encodeURIComponent(runName) : ''));
+  if (request !== AUDIT_VIEW_REQUEST) return;
+  if (r.error) {
+    showAlert('inferAlert', 'err', '读取历史运行失败', r.error);
+    return;
+  }
+  if (runName && r.run !== runName) {
+    showAlert('inferAlert', 'err', '运行记录不一致',
+      `请求的是 ${runName}，服务返回的是 ${r.run || '空'}。当前服务可能尚未重启。`,
+      '停止原来的 UI 服务，重新执行 python -B ui/server.py，再刷新页面。');
+    return;
+  }
+  SELECTED_RUN = r.run || null;
+  $('#auditRunSelect').innerHTML = savedRuns.map(x => `<option value="${esc(x.run)}">${esc(x.run)}</option>`).join('') || '<option value="">暂无保存的运行</option>';
+  if (SELECTED_RUN) $('#auditRunSelect').value = SELECTED_RUN;
+  if (DISPLAYED_RUN !== r.run) {
+    SELECTED_UNIT = null;
+    UNIT_DETAIL_REQUEST++;
+    $('#unitDetail').innerHTML = '<div class="empty">请选择左侧审核单元查看证据。</div>';
+  }
+  DISPLAYED_RUN = r.run || null;
   UNITS = r.units || [];
+  const selected = savedRuns.find(x => x.run === r.run);
+  $('#auditRunDetail').textContent = selected
+    ? `这次运行：${selected.units} 题 · ${selected.perceiver === 'vlm' ? '视觉模型' : selected.perceiver === 'null' ? '纯规则' : '识别方式未记录'} · 使用产物 ${r.run_version || selected.version || '未记录'}。切换活动版本不会改写它。`
+    : '运行完成后可在这里切换查看，旧结论和证据不会因版本切换而消失。';
+  $('#auditVersionInfo').textContent = `下一次审核使用：${r.active_version || '未确认'}。下方保留的是上一次审核结果，切换版本不会自动改写旧结果。`;
+  $('#inferInfo').textContent = r.run
+    ? `${UNITS.length} 单元 · ${r.run} · 运行版本 ${r.run_version}${r.historical ? '（历史结果，当前活动版本 ' + r.active_version + '；请重新运行审核）' : ''}`
+    : '尚未运行审核';
+  showAlert('inferAlert', r.historical ? 'warn' : '',
+    r.historical ? '当前展示的是历史审核结果' : '',
+    r.historical ? `这次结果使用 ${r.run_version}；当前活动版本为 ${r.active_version}。切换版本不会自动重算，请点击“开始审核”生成新结果。` : '');
   $('#navUnitCount').textContent = UNITS.length || '—';
   $('#kpiUAll').textContent = UNITS.length;
   $('#kpiUPass').textContent = UNITS.filter(u => u.label === 'pass').length;
@@ -1202,7 +1324,7 @@ function renderUnitList() {
         <td><span class="tag ${esc(lbl)}">${esc(lbl)}</span></td>
         <td class="num">${u.evidence}</td>
       </tr>`;
-  }).join('') || '<tr><td colspan="4" class="empty">暂无审核单元，请先点击“运行审核”。</td></tr>';
+  }).join('') || '<tr><td colspan="4" class="empty">暂无审核单元，请先点击“开始审核”。</td></tr>';
 }
 
 function highlightBox(idx, on) {
@@ -1211,9 +1333,12 @@ function highlightBox(idx, on) {
 }
 
 async function showUnit(id) {
+  const request = ++UNIT_DETAIL_REQUEST;
+  const run = DISPLAYED_RUN;
   SELECTED_UNIT = id;
   renderUnitList();
-  const d = await api('/api/unit?id=' + encodeURIComponent(id));
+  const d = await api('/api/unit?id=' + encodeURIComponent(id) + (run ? '&run=' + encodeURIComponent(run) : ''));
+  if (request !== UNIT_DETAIL_REQUEST || run !== DISPLAYED_RUN) return;
   if (d.error) {
     $('#unitDetail').innerHTML = `<div class="empty">无法加载单元详情：${esc(d.error)}</div>`;
     return;
@@ -1221,6 +1346,16 @@ async function showUnit(id) {
   const u = d.unit;
   const lbl = u.label || 'error';
   const evList = u.evidence || [];
+  const gov = d.governance;
+  const govHtml = gov ? `<details class="rule-quote-box" style="margin-top:12px">
+    <summary><strong>本规则的 SOP 与建设方案</strong> · B001 ${esc(gov.rule_version)} · 产物 ${esc(gov.artifact.version)}</summary>
+    <p><strong>适用条件：</strong>市场 Q、桌面灯、可充电；缺少适用信息时不凭图片猜测。</p>
+    <p><strong>审核步骤：</strong>${gov.sop.decision_order.map(esc).join(' → ')}</p>
+    <p><strong>本版载体阈值：</strong>${esc(gov.sop.evidence_requirements.find(x => x.check === 'placement')?.threshold_mm ?? '—')} 毫米（按申报值）</p>
+    <p><strong>建设方式：</strong>${gov.build_policy.atomic_capabilities.map(x => esc(x.capability)).join('、')}。</p>
+    <p class="mono muted" style="overflow-wrap:anywhere"><strong>规则原文 SHA-256：</strong>${esc(gov.artifact.source_hash)}</p>
+    <p class="muted">SOP 与建设方案记录规则怎样形成产物；本次结论由上述产物版本实际执行。完整建设记录保存在产物目录的 governance 文件中。</p>
+  </details>` : '';
 
   const evHtml = evList.map((e, i) => `
     <div class="ev-item" onmouseenter="highlightBox(${i}, true)" onmouseleave="highlightBox(${i}, false)">
@@ -1272,6 +1407,7 @@ async function showUnit(id) {
     </div>
 
     ${d.rule.text ? `<div class="rule-quote-box"><strong>规则原文：</strong>${esc(d.rule.text)}</div>` : ''}
+    ${govHtml}
 
     <h3 style="margin-top:14px">结构化证据（${evList.length} 条）</h3>
     ${evHtml}
@@ -1289,37 +1425,163 @@ async function loadVersions(silent = false) {
   }
   const list = v.versions || [];
   $('#navVerCount').textContent = list.length || '—';
+  const r = await api('/api/runs');
+  const runs = r.runs || [];
+  RUN_OPTIONS = runs;
+  const active = list.find(x => x.active);
+  const latest = runs[0];
+  $('#activeVersionSummary').innerHTML = `<p style="margin:0 0 6px"><strong>下一次审核使用：</strong><span class="mono">${esc(v.active || '未确认')}</span>
+    ${active ? ` · ${active.entries} 份规则产物` : ''}</p>
+    <p style="margin:0">${latest ? `最近保存的审核使用 <span class="mono">${esc(latest.version || '版本未记录')}</span>（${esc(latest.run)}）。` : '尚无保存的审核运行。'}
+    切换活动版本只影响之后的新审核，历史结论不会被改写。</p>`;
   if (silent) return;
 
   $('#versionList').innerHTML = list.map(x => `
     <tr>
       <td class="mono"><strong>${esc(x.id)}</strong>${x.baseline ? ' <span class="tag">基线</span>' : ''}</td>
+      <td>${x.baseline ? '冻结基线' : x.has_feedback_report ? '教师反馈候选' : x.id.endsWith('-work') ? '单条构建工作副本' : '本地构建版本'}</td>
       <td class="num">${x.entries}</td>
+      <td>${x.changed_from_baseline.length ? `<strong>${x.changed_from_baseline.length} 项</strong><div class="muted" style="font-size:12px;max-width:330px;overflow-wrap:anywhere">${esc(x.changed_from_baseline.join('、'))}</div>` : '<span class="muted">规则内容与基线相同；独立保存的版本记录</span>'}</td>
+      <td class="num">${runs.filter(run => run.version === x.id).length} 次</td>
       <td>${x.active ? '<span class="tag pass">当前活动</span>' : '<span class="tag">未激活</span>'}</td>
-      <td><button class="act sm ${x.active ? 'ghost' : ''}" ${x.active ? 'disabled' : ''} onclick="activateVersion('${esc(x.id)}')">激活版本</button></td>
-    </tr>`).join('') || '<tr><td colspan="4" class="empty">暂无版本</td></tr>';
+      <td><div class="row"><button class="act sm ${x.active ? 'ghost' : ''}" ${x.active ? 'disabled' : ''} onclick="activateVersion('${esc(x.id)}')">本地切换</button>
+      <button class="act ghost sm" onclick="showVersionRuns('${esc(x.id)}')">查看审核运行</button>
+      ${x.has_feedback_report ? `<button class="act ghost sm" onclick="showFeedbackReport('${esc(x.id)}')">查看反馈记录</button>` : ''}</div></td>
+    </tr>`).join('') || '<tr><td colspan="7" class="empty">暂无版本</td></tr>';
 
-  const r = await api('/api/runs');
-  const runs = r.runs || [];
-  const opts = runs.map(x => `<option value="${esc(x.run)}">${esc(x.run)}（${x.units} 单元）</option>`).join('');
+  showVersionRuns(SELECTED_VERSION && list.some(x => x.id === SELECTED_VERSION) ? SELECTED_VERSION : v.active, false);
+  const opts = runs.map(x => `<option value="${esc(x.run)}">${esc(x.run)}</option>`).join('');
   $('#baseRun').innerHTML = opts || '<option value="">暂无运行记录</option>';
   $('#candRun').innerHTML = opts || '<option value="">暂无运行记录</option>';
   if (runs.length > 1) {
     $('#candRun').value = runs[0].run;
     $('#baseRun').value = runs[1].run;
   }
+  showRunSelection();
+}
+
+function showVersionRuns(version, scroll = true) {
+  SELECTED_VERSION = version;
+  const runs = RUN_OPTIONS.filter(x => x.version === version);
+  $('#versionRunTitle').textContent = `${version} 使用记录`;
+  $('#versionRunHint').textContent = runs.length
+    ? `${runs.length} 次审核实际使用这套产物。点击某次运行可查看当时的题目、结论和证据；不会重新调用模型。`
+    : '目前没有审核运行使用这套产物。激活后还需开始一次新审核，才会出现使用记录。';
+  $('#versionRunList').innerHTML = runs.map(x => `<div class="version-run-row">
+    <strong class="mono">${esc(x.run)}</strong><span>${x.units} 题</span>
+    <span>${x.perceiver === 'vlm' ? '视觉模型' : x.perceiver === 'null' ? '纯规则' : '方式未记录'}</span>
+    <span class="muted">使用版本 ${esc(x.version)}</span>
+    <button class="act ghost sm" onclick="goToAuditRun('${esc(x.run)}')">查看审核证据</button>
+  </div>`).join('') || '';
+  if (scroll) $('#versionRunPanel').scrollIntoView({behavior:'smooth', block:'nearest'});
+}
+
+function goToAuditRun(run) {
+  if (!RUN_OPTIONS.some(x => x.run === run)) return;
+  SELECTED_RUN = run;
+  SELECTED_UNIT = null;
+  document.querySelector('nav button[data-tab="evidence"]').click();
+  $('#auditRunSelect').scrollIntoView({behavior:'smooth', block:'nearest'});
+}
+
+function showRunSelection() {
+  for (const [selectId, detailId] of [['baseRun', 'baseRunDetail'], ['candRun', 'candRunDetail']]) {
+    const item = RUN_OPTIONS.find(x => x.run === $('#' + selectId).value);
+    $('#' + detailId).textContent = item
+      ? `${item.units} 题 · ${item.perceiver === 'vlm' ? '视觉识别' : item.perceiver === 'null' ? '纯规则' : '识别方式未记录'} · 产物 ${item.version || '版本未记录'}`
+      : '尚无运行记录';
+  }
+}
+
+async function previewFeedback() {
+  $('#candidateButton').disabled = true;
+  const file = $('#feedbackFile').files[0];
+  if (!file) return;
+  try {
+    const r = await api('/api/feedback/preview', {feedback_data: await file.text()});
+    if (r.error) throw new Error(r.error);
+    $('#feedbackPreview').innerHTML = `<strong>基线：${esc(r.baseline)}</strong> · ${r.items} 条意见 · 反馈编号 ${esc(r.feedback_id || '—')}<br>
+      ${r.matches ? '✓ 反馈与基线摘要一致，可以生成候选。' : '✕ 反馈不是针对这份基线，请核对文件；系统不会据此修改候选。'}
+      ${r.active !== r.baseline ? `<br>当前活动的是 ${esc(r.active)}；本次仍以只读基线 ${esc(r.baseline)} 为起点。` : ''}`;
+    $('#candidateButton').disabled = !r.matches;
+  } catch (e) {
+    $('#feedbackPreview').textContent = `无法读取反馈文件：${e}`;
+  }
+}
+
+async function createCandidate() {
+  showAlert('versionAlert', '');
+  const feedback = $('#feedbackFile').files[0], input = $('#repairFile').files[0];
+  if (!feedback || !input) {
+    showAlert('versionAlert', 'warn', '还缺文件', '请选择教师反馈文件和对应题目文件。');
+    return;
+  }
+  const r = await api('/api/iterate', {feedback_data: await feedback.text(), input_data: await input.text()});
+  if (r.error) {
+    showAlert('versionAlert', 'err', '反馈处理失败', r.error,
+      '请检查文件格式和反馈绑定的基线版本。');
+    return;
+  }
+  renderFeedbackReport(r.version, r);
+  await loadVersions();
+}
+
+function renderFeedbackReport(version, report) {
+  const decisions = report.decisions || [];
+  const action = report.action === 'changed' ? '产物已修改' : '未修改产物';
+  const decisionLabel = {accept:'采纳并修改', no_change:'已满足，无需修改', reject:'不采纳', defer:'待核实'};
+  $('#feedbackReport').innerHTML = `<div class="feedback-report">
+    <div class="feedback-report-head"><div><strong>候选 ${esc(version)}</strong>
+      <p class="muted">反馈编号 ${esc(report.feedback_id || '—')} · ${action} · ${decisions.length} 条意见</p></div>
+      <button class="act ghost sm" onclick="closeFeedbackReport()">收起记录</button></div>
+    <p class="muted">处理顺序：查看改动 → 用同一批题分别运行基线与候选 → 比较结论和证据 → 核验后再决定是否激活。候选不会自动激活；正式发布仍需组织方保护集检查。</p>
+    ${decisions.map(d => `<div class="feedback-decision">
+      <strong>${esc(d.packet_id || '未编号意见')}</strong> · ${esc(decisionLabel[d.resolution || (d.decision === 'accept' && !d.change_applied ? 'no_change' : d.decision)] || d.decision || '未决定')} · ${d.change_applied ? '已修改产物' : '未修改产物'}
+      ${d.teacher_source === 'local_demo_not_organizer' ? '<p class="muted">本地演示意见，非组织方教师反馈。</p>' : ''}
+      <p>处理理由：${esc(d.reason || '未记录')}</p>
+      ${(d.rule_citations || []).map(c => `<div class="feedback-cite"><strong>${esc(typeof c === 'string' ? c : c.cite || '规则依据')}</strong>
+        ${typeof c === 'string' ? '' : `<div>${esc(c.quote || '未记录原文')}</div>`}</div>`).join('')}
+    </div>`).join('') || '<p class="muted">没有意见条目。</p>'}</div>`;
+  $('#feedbackReport').scrollIntoView({behavior:'smooth', block:'nearest'});
+}
+
+function closeFeedbackReport() {
+  $('#feedbackReport').innerHTML = '';
+}
+
+function resetFeedbackForm() {
+  $('#feedbackFile').value = '';
+  $('#repairFile').value = '';
+  $('#feedbackPreview').textContent = '请选择反馈文件，系统将核对它绑定的基线版本。';
+  $('#candidateButton').disabled = true;
+  closeFeedbackReport();
+}
+
+async function showFeedbackReport(version) {
+  showAlert('versionAlert', '');
+  const r = await api(`/api/iteration/report?version=${encodeURIComponent(version)}`);
+  if (r.error) {
+    showAlert('versionAlert', 'err', '无法打开反馈记录', r.error,
+      '请确认该候选的迭代报告仍在版本目录中。');
+    return;
+  }
+  renderFeedbackReport(r.version, r.report);
 }
 
 async function activateVersion(id) {
   showAlert('versionAlert', '');
+  if (!confirm(`将本地活动版本切换为 ${id}，供之后的新审核使用。此操作不代表通过组织方保护集门槛。继续吗？`)) return;
   const r = await api('/api/activate', { version: id });
   if (r.error) {
     showAlert('versionAlert', 'err', `激活版本失败：${id}`, r.error);
     return;
   }
-  toast(`已激活版本：${id}`);
+  toast(`本地活动版本已切换：${id}`);
   await loadVersions();
   updateActiveBadge(await api('/api/state'));
+  await loadUnits();
+  showAlert('versionAlert', 'warn', '本地活动版本已切换',
+    `后续新审核将使用 ${id}。历史结果不变；请重跑同一批题并比较。正式发布仍须组织方保护集核验。`);
 }
 
 async function rollback() {
@@ -1332,13 +1594,20 @@ async function rollback() {
   toast('已回滚至基线版本');
   await loadVersions();
   updateActiveBadge(await api('/api/state'));
+  await loadUnits();
+  showAlert('versionAlert', 'warn', '已回滚基线',
+    '后续新审核将使用基线产物；已有审核结果仍保留当时使用的版本。请重新审核后核对结果。');
 }
 
 async function compareRuns() {
   showAlert('versionAlert', '');
   const b = $('#baseRun').value, c = $('#candRun').value;
   if (!b || !c) {
-    showAlert('versionAlert', 'warn', '无法比较', '请先在“审核证据”页至少完成两次运行，再选择基线与候选运行进行比较。');
+    showAlert('versionAlert', 'warn', '无法比较', '请先在“商品审核”页至少完成两次运行。');
+    return;
+  }
+  if (b === c) {
+    showAlert('versionAlert', 'warn', '请选择两次不同的运行', '同一份结果与自身比较无法反映审核变化。');
     return;
   }
   const d = await api(`/api/compare?baseline=${encodeURIComponent(b)}&candidate=${encodeURIComponent(c)}`);
@@ -1347,8 +1616,16 @@ async function compareRuns() {
     return;
   }
   const n = d.counts;
+  const cinfo = d.comparability || {};
+  const base = cinfo.baseline || {}, cand = cinfo.candidate || {};
+  const comparable = n.compared === n.total && cinfo.same_shared_inputs === true && cinfo.same_perceiver === true;
+  const note = comparable
+    ? `同一批输入、同一感知模式；产物版本：${base.version || '未记录'} → ${cand.version || '未记录'}。`
+    : `仅统计共同题。输入一致：${cinfo.same_shared_inputs === null ? '未记录' : cinfo.same_shared_inputs ? '是' : '否'}；感知模式：${base.perceiver || '未记录'} → ${cand.perceiver || '未记录'}；产物版本：${base.version || '未记录'} → ${cand.version || '未记录'}。不能把这些差异直接归因于规则修改。`;
   $('#compareInfo').textContent = `${b} → ${c}`;
   $('#versionSummary').innerHTML = `
+    <p class="${comparable ? 'muted' : 'warn'}" style="margin:0 0 12px">${esc(note)}</p>
+    <p class="muted" style="margin:0 0 12px">公开题共 ${n.total} 单元；两次都运行、可对比 ${n.compared} 单元；未共同运行 ${n.not_compared} 单元。下方四类只统计可对比单元。</p>
     <div class="kpis" style="margin-bottom:0">
       <div class="kpi ok"><div class="k-label">修复（错 → 对）</div><div class="k-val">${n.fixed}</div></div>
       <div class="kpi bad"><div class="k-label">新增错误（对 → 错）</div><div class="k-val">${n.new_error}</div></div>
@@ -1358,6 +1635,35 @@ async function compareRuns() {
 }
 
 /* ---- 5. Plugins ---- */
+async function loadPluginRuns() {
+  const response = await api('/api/runs');
+  const runs = response.runs || [];
+  RUN_OPTIONS = runs;
+  const preferred = SELECTED_PLUGIN_RUN || SELECTED_RUN || runs[0]?.run;
+  SELECTED_PLUGIN_RUN = runs.some(x => x.run === preferred) ? preferred : (runs[0]?.run || null);
+  $('#pluginRunSelect').innerHTML = runs.map(x =>
+    `<option value="${esc(x.run)}">${esc(x.run)} · ${x.units} 题 · ${x.perceiver === 'vlm' ? '视觉模型' : x.perceiver === 'null' ? '纯规则' : '方式未记录'} · ${esc(x.version || '版本未记录')}</option>`
+  ).join('') || '<option value="">暂无保存的审核</option>';
+  if (SELECTED_PLUGIN_RUN) $('#pluginRunSelect').value = SELECTED_PLUGIN_RUN;
+  showPluginRunDetail(runs);
+}
+
+function showPluginRunDetail(runs) {
+  const item = runs.find(x => x.run === SELECTED_PLUGIN_RUN);
+  $('#pluginRunDetail').textContent = item
+    ? `将评估 ${item.run}：${item.units} 题，使用产物 ${item.version || '版本未记录'}，${item.perceiver === 'vlm' ? '视觉模型' : item.perceiver === 'null' ? '纯规则' : '识别方式未记录'}。活动版本切换不会更改这次结果。`
+    : '尚无可评估的运行；请先到“商品审核”完成一次审核。';
+}
+
+function selectPluginRun() {
+  SELECTED_PLUGIN_RUN = $('#pluginRunSelect').value || null;
+  showPluginRunDetail(RUN_OPTIONS);
+  $('#pluginReport').textContent = '请选择插件并运行，报告将对应上方选定的审核。';
+  $('#pluginMeta').textContent = '未运行';
+  $('#pluginMetrics').style.display = 'none';
+  showAlert('pluginAlert', '');
+}
+
 function renderPlugins(enabled) {
   const defs = [
     { id: 'conclusion', name: '结论质量插件', desc: '按官方协议 1.3.1 口径计算 A / U / Q、机审率与非法输出计数。' },
@@ -1403,6 +1709,16 @@ async function savePlugins() {
 
 async function runPlugin(id) {
   showAlert('pluginAlert', '');
+  if (!BACKEND_COMPATIBLE) {
+    showAlert('pluginAlert', 'err', '需要重启界面服务',
+      '当前 Python 服务不支持按所选运行评估；继续操作会得到另一份审核的分数。',
+      '停止原来的 UI 服务，重新执行 python -B ui/server.py，再刷新页面。');
+    return;
+  }
+  if (!SELECTED_PLUGIN_RUN) {
+    showAlert('pluginAlert', 'warn', '没有可评估的审核', '请先到“商品审核”完成一次审核。');
+    return;
+  }
   const enabled = $(`#p-${id}`).checked;
   if (!enabled) {
     showAlert(
@@ -1413,9 +1729,13 @@ async function runPlugin(id) {
     );
     return;
   }
-  const r = await api('/api/evaluate', { plugin: id });
+  const requestedRun = SELECTED_PLUGIN_RUN;
+  const r = await api('/api/evaluate', { plugin: id, run: requestedRun });
+  if (SELECTED_PLUGIN_RUN !== requestedRun) return;
   $('#pluginReport').textContent = JSON.stringify(r, null, 2);
-  $('#pluginMeta').textContent = r.plugin_id ? `${r.plugin_id} v${r.plugin_version || '?'} · schema ${r.input_schema_version || '?'}` : '执行异常';
+  $('#pluginMeta').textContent = r.plugin_id
+    ? `${r.plugin_id} v${r.plugin_version || '?'} · ${r.evaluated_run || requestedRun} · 产物 ${r.run_version || '未记录'}`
+    : '执行异常';
 
   if (r.error || (r.errors && r.errors.length)) {
     const errText = r.error || r.errors.join('；');

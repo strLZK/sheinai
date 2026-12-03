@@ -25,7 +25,8 @@ def _digest(path: Path) -> str:
 
 
 def evaluate(plugin: str, inputs: Path, outputs: Path, references: Path, out: Path,
-             timeout: float | None = None, root: Path | None = None) -> dict:
+             timeout: float | None = None, root: Path | None = None,
+             scope_inputs: bool = False, artifact_dir: Path | None = None) -> dict:
     root = root or Path(__file__).resolve().parents[2]
     timeout = timeout or float(os.environ.get("PLUGIN_TIMEOUT_SECONDS", "300"))
     before = {p: _digest(p) for p in (inputs, outputs, references)}
@@ -34,6 +35,10 @@ def evaluate(plugin: str, inputs: Path, outputs: Path, references: Path, out: Pa
         report_path = Path(tmp) / "report.json"
         cmd = [sys.executable, "-m", "audit.plugin_runner", plugin,
                str(inputs), str(outputs), str(references), str(report_path)]
+        if scope_inputs:
+            cmd.append("--scope-inputs")
+        if artifact_dir is not None:
+            cmd.extend(("--artifacts", str(artifact_dir)))
         try:
             proc = subprocess.run(cmd, cwd=str(root), timeout=timeout, capture_output=True, text=True)
         except subprocess.TimeoutExpired:

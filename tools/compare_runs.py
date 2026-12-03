@@ -50,14 +50,19 @@ def main() -> int:
         except Exception:  # noqa: BLE001 —— 真值/输入不匹配时如实报告
             return set()
 
-    base_ok, cand_ok = correct_ids(base), correct_ids(cand)
     all_ids = {r["audit_unit_id"] for r in refs}
+    base_ids = {r.get("audit_unit_id") for r in base} & all_ids
+    cand_ids = {r.get("audit_unit_id") for r in cand} & all_ids
+    shared = base_ids & cand_ids
+    base_ok, cand_ok = correct_ids(base) & shared, correct_ids(cand) & shared
     fixed = cand_ok - base_ok
     new_error = base_ok - cand_ok
-    both_wrong = all_ids - base_ok - cand_ok
+    both_wrong = shared - base_ok - cand_ok
     report = {
         "counts": {
             "total": len(all_ids),
+            "compared": len(shared),
+            "not_compared": len(all_ids - shared),
             "fixed": len(fixed),
             "new_error": len(new_error),
             "unchanged": len(base_ok & cand_ok),
