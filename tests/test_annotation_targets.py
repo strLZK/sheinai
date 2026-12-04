@@ -56,6 +56,45 @@ class TargetRouting(unittest.TestCase):
             self.assertEqual(output["bbox"], [0.1, 0.2, 0.4, 0.3])
             self.assertEqual(output["label"], "pass")
 
+    def test_unreadable_whole_line_merges_visible_field_name_bbox(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            task = {"audit_unit_id": "u2", "rule_id": "B001", "rule_version": "3.0",
+                    "materials": [{"material_id": "m1", "page_index": 1}]}
+            target = {"annotation_id": "a2", "audit_unit_id": "u2",
+                      "material_id": "m1", "page_index": 1,
+                      "target": "提取指定材料中的型号完整文本行，包含字段名。不可读时value=null，框选该行或其遮挡区域。"}
+            (root / "tasks.jsonl").write_text(json.dumps(task) + "\n", encoding="utf-8")
+            (root / "targets.jsonl").write_text(json.dumps(target, ensure_ascii=False) + "\n",
+                                                encoding="utf-8")
+
+            class FakePerceiver:
+                call_log = []
+
+                def read(self, _task, _policy):
+                    return Perception(fields=[ExtractedField("m1", 1, "型号", None, readable=False,
+                                                             bbox=(0.184, 0.187, 0.274, 0.225))])
+
+                def annotation_target(self, _task, _target):
+                    return {"status": "unreadable", "value": None,
+                            "bbox": [0.184, 0.187, 0.274, 0.225]}
+
+                def field_name_bbox(self, _task, _key, _mid, _page):
+                    return [0.118, 0.19, 0.178, 0.22]
+
+            manifest = {"B001@3.0": {"artifact": {"policy": {"rule_id": "B001", "version": "3.0"}}}}
+            with patch("audit.commands.infer.load_manifest", return_value=manifest), \
+                 patch("audit.commands.annotate.decide_outcome",
+                       return_value=SimpleNamespace(label="ambiguous")), \
+                 patch("audit.commands.annotate.annotation_errors", return_value=[]):
+                result = annotate(root / "tasks.jsonl", root / "targets.jsonl", root,
+                                  root / "out.jsonl", perceiver=FakePerceiver())
+            self.assertEqual(result["written"], 1)
+            output = json.loads((root / "out.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(output["status"], "unreadable")
+            self.assertIsNone(output["value"])
+            self.assertEqual(output["bbox"], [0.118, 0.187, 0.274, 0.225])
+
     def test_does_not_pick_an_unrelated_first_field_or_duplicate(self):
         target = {"material_id": "m1", "page_index": 1, "target": "提取材料编号完整文本行"}
         policy = {"extract": {"fields": ["型号", "材料编号"]}}

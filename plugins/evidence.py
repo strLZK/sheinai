@@ -33,8 +33,9 @@ def _overlap(a, b):
 
 
 def _field_value(text):
-    """允许字段前有材料/视图说明，只提取末尾的明确字段取值。"""
-    match = re.search(r"(?:^|[\s，,；;])([^\s=:：，,；;]{1,30})\s*[=:：]\s*(\S+)", str(text or ""))
+    """允许字段前有材料/视图说明、末尾有括号附注（如对照或违规原因），只提取明确字段取值。"""
+    cleaned = re.sub(r"[（(][^）)]*[）)]\s*$", "", str(text or "").strip())
+    match = re.search(r"(?:^|[\s，,；;])([^\s=:：，,；;]{1,30})\s*[=:：]\s*([^\s（(]+)", cleaned)
     if not match:
         return None
     return _normalize(match.group(1)), _normalize(match.group(2).rstrip("，,。；;"))

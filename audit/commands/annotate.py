@@ -176,6 +176,14 @@ def annotate(input_path: Path, targets_path: Path, build_dir: Path, out_path: Pa
                             raise ValueError("target_line_missing_field_name")
                         check_value = match.group(1)
                     status = _field_status(key, check_value, policy)
+                if (bbox is not None and key and _whole_line_target(target)
+                        and hasattr(perceiver, "field_name_bbox")):
+                    try:
+                        name_bbox = perceiver.field_name_bbox(
+                            task, key, target["material_id"], target["page_index"])
+                        bbox = _merge_same_line(bbox, name_bbox)
+                    except Exception:  # noqa: BLE001 —— 定位失败保留已有框
+                        pass
                 row = {
                     "annotation_id": target["annotation_id"],
                     "audit_unit_id": target["audit_unit_id"],
