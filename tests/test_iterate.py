@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -70,7 +71,8 @@ class CitationIndex(unittest.TestCase):
                   "rule_text": "1. 第一个要求。\n2. 第二个要求。"},
                  {"rule_id": "R014", "version": "3.0", "rule_text": "批次号须为日期加流水号。"}]
         cls.index = build_index("总则第一段。\n\n总则第二段。", "补充一段。", rules)
-        real = ROOT / "O2_AI商品审核官_资料包" / "04_最小对接样例" / "rules.jsonl"
+        kit = Path(os.environ["O2_KIT_DIR"]) if os.environ.get("O2_KIT_DIR") else (ROOT / "O2_AI商品审核官_资料包")
+        real = kit / "04_最小对接样例" / "rules.jsonl"
         cls.real_index = {}
         if real.exists():
             rows = [json.loads(x) for x in real.read_text(encoding="utf-8").splitlines() if x.strip()]

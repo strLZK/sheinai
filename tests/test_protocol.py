@@ -8,6 +8,7 @@ every other number we produce is suspect.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -17,7 +18,8 @@ sys.path.insert(0, str(ROOT / "vendor" / "protocol"))
 
 from quality import metric  # noqa: E402
 
-DEV = ROOT / "O2_AI商品审核官_资料包" / "03_公开开发集"
+KIT = Path(os.environ["O2_KIT_DIR"]) if os.environ.get("O2_KIT_DIR") else (ROOT / "O2_AI商品审核官_资料包")
+DEV = KIT / "03_公开开发集"
 
 
 def rows(path: Path) -> list[dict]:
@@ -27,6 +29,8 @@ def rows(path: Path) -> list[dict]:
 class ProtocolSanity(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        if not (DEV / "inputs" / "audit_inputs.jsonl").exists():
+            raise unittest.SkipTest("公开开发集不存在（提交包不含资料包，可设置 O2_KIT_DIR 运行此组）")
         cls.tasks = rows(DEV / "inputs" / "audit_inputs.jsonl")
         cls.refs = rows(DEV / "references" / "audit_gold.jsonl")
         cls.preds = rows(DEV / "reference_predictions.jsonl")

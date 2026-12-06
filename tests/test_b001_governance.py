@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,9 +13,10 @@ from audit.build.governance import build_b001_record
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACK = (ROOT / "O2_AI商品审核官_资料包"
-        if (ROOT / "O2_AI商品审核官_资料包").exists()
-        else ROOT.parent / "O2" / "O2_AI商品审核官_资料包")
+PACK = (Path(os.environ["O2_KIT_DIR"]) if os.environ.get("O2_KIT_DIR")
+        else (ROOT / "O2_AI商品审核官_资料包"
+              if (ROOT / "O2_AI商品审核官_资料包").exists()
+              else ROOT.parent / "O2" / "O2_AI商品审核官_资料包"))
 
 
 class B001GovernanceTests(unittest.TestCase):

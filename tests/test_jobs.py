@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -16,8 +17,26 @@ from audit.commands.infer import infer  # noqa: E402
 from audit.jobs import Job, read_jsonl  # noqa: E402
 from audit.perceive.base import NullPerceiver  # noqa: E402
 
-DEV = ROOT / "O2_AI商品审核官_资料包" / "03_公开开发集" / "inputs"
+KIT = Path(os.environ["O2_KIT_DIR"]) if os.environ.get("O2_KIT_DIR") else (ROOT / "O2_AI商品审核官_资料包")
+DEV = KIT / "03_公开开发集" / "inputs"
 BUILD = ROOT / "build"
+
+
+def _synthetic_tasks() -> list[dict]:
+    return [
+        {
+            "audit_unit_id": f"u_synth_{i}",
+            "sample_id": f"s_synth_{i}",
+            "rule_id": "B001",
+            "rule_version": "3.0",
+            "review_date": "2029-07-12",
+            "metadata": {"market": "Q", "category": "桌面灯", "power_mode": "可充电",
+                         "declared_model": "EDU-100", "package_longest_edge_mm": 90},
+            "materials": [{"material_id": f"m_{i}", "role": "package_photos",
+                           "relative_path": f"m_{i}.png", "media_type": "image/png", "page_index": 1}],
+        }
+        for i in range(1, 4)
+    ]
 
 
 class StopAfterFirst(NullPerceiver):
@@ -38,8 +57,12 @@ class JobResume(unittest.TestCase):
     def setUp(self):
         if not BUILD.exists():
             self.skipTest("build/ 不存在")
-        tasks = [json.loads(x) for x in (DEV / "audit_inputs.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
-        self.tasks = tasks[:3]
+        inputs_file = DEV / "audit_inputs.jsonl"
+        if inputs_file.exists():
+            tasks = [json.loads(x) for x in inputs_file.read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.tasks = tasks[:3]
+        else:
+            self.tasks = _synthetic_tasks()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.input = self.root / "input.jsonl"
